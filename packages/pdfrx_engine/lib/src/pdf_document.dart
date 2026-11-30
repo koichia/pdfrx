@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'pdf_document_event.dart';
+import 'pdf_exception.dart';
 import 'pdf_font_resolver.dart';
 import 'pdf_outline_node.dart';
 import 'pdf_page.dart';
@@ -86,10 +87,14 @@ abstract class PdfDocument {
   /// are loaded progressively when [PdfDocument.loadPagesProgressively] is called explicitly.
   ///
   /// [sourceName] must be some ID, e.g., file name or URL, to identify the source of the PDF. If [sourceName] is not
-  /// unique for each source, the viewer may not work correctly.
+  /// unique for each source, the viewer may not work correctly. When omitted, a SHA-256 digest of [data] identifies
+  /// the source. Supply a stable name when available to avoid hashing large inputs.
   ///
   /// Web only: [allowDataOwnershipTransfer] is used to determine if the data buffer can be transferred to
-  /// the worker thread.
+  /// the worker thread. If true, a complete backing buffer may be detached and must no longer be used by the caller,
+  /// including through other views of the same buffer, even if opening fails. Subviews are copied to an exact-size
+  /// buffer so bytes outside the view remain usable. If false, the caller's buffer remains usable.
+  /// Web uploads the source once and reuses it across password attempts.
   ///
   /// On native PDFium platforms, [maxSizeToCacheOnMemory] is the maximum PDF size to load directly into native
   /// memory. Larger documents use on-demand reads. The default is 1MB. Other backends ignore this option.
@@ -199,7 +204,10 @@ abstract class PdfDocument {
   ///
   /// [withCredentials] is used to specify whether to include credentials in the request (Only supported on Web).
   ///
-  /// [timeout] is used to specify the timeout duration for each HTTP request (Only supported on non-Web platforms).
+  /// [timeout] limits each complete HTTP request, including the response body (non-Web platforms only).
+  /// It also limits waiting for headers or the next body chunk. When omitted, the idle limit is five seconds
+  /// and the total limit is five minutes. Expiration aborts the request; partially downloaded blocks are not cached.
+  /// Increase this value for slow connections or large full downloads from servers without range support.
   static Future<PdfDocument> openUri(
     Uri uri, {
     PdfPasswordProvider? passwordProvider,
@@ -280,6 +288,8 @@ abstract class PdfDocument {
   /// Save the PDF document.
   ///
   /// This function internally calls [assemble] before encoding the PDF.
+  /// The native PDFium backend throws [PdfException] if saving fails, rather
+  /// than returning an empty or partially encoded PDF as a successful result.
   Future<Uint8List> encodePdf({bool incremental = false, bool removeSecurity = false});
 
   /// Execute native document task with the native document handle.
@@ -342,6 +352,47 @@ abstract class PdfDocument {
       final result = await fontManager.loadMissingFonts(event.missingFonts, onProgress: onProgress);
       await onLoadComplete(result);
     });
+  }
+}
+
+/// Optional backend support for measuring unloaded pages without refreshing their content.
+///
+/// Consumers should call [PdfDocumentMetadataLoading.loadPageMetadata], which also
+/// supports documents that do not implement this interface.
+abstract interface class PdfPageMetadataLoader {
+  /// Loads metadata for the unloaded pages in [pageNumbers] (1-based).
+  ///
+  /// Already loaded pages are left unchanged. Metadata-only notifications must
+  /// never describe a content refresh or a page moved to a different slot.
+  Future<void> loadPageMetadata({required List<int> pageNumbers});
+}
+
+/// Metadata loading that remains compatible with custom [PdfDocument] implementations.
+extension PdfDocumentMetadataLoading on PdfDocument {
+  /// Measures the unloaded pages in [pageNumbers] (1-based).
+  ///
+  /// Use this for on-demand page dimensions. It does not refresh edited content;
+  /// use [PdfDocument.reloadPages] after editing the native document instead.
+  /// Native PDFium and WASM distinguish these measurements from content changes,
+  /// allowing viewers to retain images whose geometry is unchanged.
+  ///
+  /// Other backends fall back to [PdfDocument.reloadPages] for the unloaded pages
+  /// and conservatively invalidate images through their existing page events.
+  Future<void> loadPageMetadata({required List<int> pageNumbers}) async {
+    final document = this;
+    if (document is PdfPageMetadataLoader) {
+      await (document as PdfPageMetadataLoader).loadPageMetadata(pageNumbers: pageNumbers);
+      return;
+    }
+    final snapshot = pages;
+    final unloaded = <int>{};
+    for (final pageNumber in pageNumbers) {
+      if (pageNumber < 1 || pageNumber > snapshot.length) {
+        throw ArgumentError.value(pageNumber, 'pageNumbers', 'Page number is outside the document');
+      }
+      if (!snapshot[pageNumber - 1].isLoaded) unloaded.add(pageNumber);
+    }
+    if (unloaded.isNotEmpty) await reloadPages(pageNumbersToReload: unloaded.toList());
   }
 }
 

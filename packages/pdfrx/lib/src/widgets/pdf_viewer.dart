@@ -26,6 +26,7 @@ import 'internals/page_layout_index.dart';
 import 'internals/page_link_loader.dart';
 import 'internals/pdf_error_widget.dart';
 import 'internals/pdf_viewer_key_handler.dart';
+import 'internals/text_selection_index.dart';
 import 'internals/widget_size_sniffer.dart';
 import 'layout/pdf_fit_mode.dart';
 import 'layout/pdf_page_layout_strategy.dart';
@@ -290,12 +291,15 @@ class _PdfViewerState extends State<PdfViewer>
   // Without a shared budget, keep the legacy cache limit without capping in-flight renders.
   late final _localImageBudget = PdfImageCacheBudget(maximumBytes: 0x1fffffffffffff);
   PdfImageCacheBudget get _imageBudget => widget.params.imageCacheBudget ?? _localImageBudget;
+  late int _lastImageBudgetMaximumBytes;
+  bool _imageBudgetEvictedOwnImage = false;
 
   late final _canvasLinkPainter = _CanvasLinkPainter(this);
 
   // Changes to the stream rebuilds the viewer
   final _updateStream = BehaviorSubject<Matrix4>();
 
+  final _textSelectionIndexes = TextSelectionIndexCache();
   PdfPageTextCache? _textCache;
   PdfPageTextCacheLease? _textCacheLease;
   ({int? first, int? last, List<int> visible})? _textCachePins;
@@ -361,6 +365,7 @@ class _PdfViewerState extends State<PdfViewer>
   @override
   void initState() {
     super.initState();
+    _lastImageBudgetMaximumBytes = _imageBudget.maximumBytes;
     _imageBudget.addListener(_onImageBudgetChanged);
     SemanticsBinding.instance.addSemanticsEnabledListener(_onSemanticsEnabledChanged);
     _viewerInstanceId = ++_viewerInstanceCounter;
@@ -394,6 +399,8 @@ class _PdfViewerState extends State<PdfViewer>
     }
     if (!identical(widget.params.imageCacheBudget, oldWidget.params.imageCacheBudget)) {
       (oldWidget.params.imageCacheBudget ?? _localImageBudget).removeListener(_onImageBudgetChanged);
+      _lastImageBudgetMaximumBytes = _imageBudget.maximumBytes;
+      _imageBudgetEvictedOwnImage = false;
       _imageBudget.addListener(_onImageBudgetChanged);
       _imageCache.releaseAllImages();
       _magnifierImageCache.releaseAllImages();
@@ -401,10 +408,10 @@ class _PdfViewerState extends State<PdfViewer>
     if (widget.params.isVisible != oldWidget.params.isVisible) {
       _visibilityGeneration++;
       if (!widget.params.isVisible) {
+        _stopSelectionHandleDrag();
+        _setMagnifierVisible(false);
         _interactionDelegate?.stop();
         _animController.stop();
-        _selectionHandleTicker?.stop();
-        _selectionHandleGlobalPosition = null;
         _interactionEndedTimer?.cancel();
         _isInteractionGoingOn = false;
         _settleTimer?.cancel();
@@ -533,6 +540,7 @@ class _PdfViewerState extends State<PdfViewer>
     _textCacheLease = null;
     _textCachePins = null;
     _textCache = null;
+    _textSelectionIndexes.clear();
     _pendingTextLoads.clear();
     _clearTextSelections(invalidate: false);
     _pagesBeingMeasured.clear();
@@ -606,7 +614,7 @@ class _PdfViewerState extends State<PdfViewer>
           .toList();
       if (unloadedPageNumbers.isNotEmpty) {
         try {
-          await document.reloadPages(pageNumbersToReload: unloadedPageNumbers);
+          await document.loadPageMetadata(pageNumbers: unloadedPageNumbers);
         } catch (error) {
           debugPrint('PdfViewer: Priority page loading failed: $error');
         }
@@ -666,6 +674,7 @@ class _PdfViewerState extends State<PdfViewer>
   void dispose() {
     _imageBudget.removeListener(_onImageBudgetChanged);
     _localImageBudget.dispose();
+    _textSelectionIndexes.clear();
     _textCacheLease?.dispose();
     _selectedTextSnapshot = null;
     _textCopyInvalidators.clear();
@@ -750,15 +759,24 @@ class _PdfViewerState extends State<PdfViewer>
       for (final invalidateCopy in _textCopyInvalidators) {
         invalidateCopy(event);
       }
+      final pageCount = event.document.pages.length;
+      if (_layout != null && pageCount < _layout!.pageLayouts.length) {
+        _textSelectionIndexes.clear();
+        _imageCache.releaseImagesAfter(pageCount);
+        _magnifierImageCache.releaseImagesAfter(pageCount);
+      }
       _layoutDirty = true;
       // FIXME: We can handle the event more efficiently by only updating the affected pages.
       for (final change in event.changes.entries) {
         _imageCache.cancelPendingRenderings(change.key);
         _magnifierImageCache.cancelPendingRenderings(change.key);
-        _imageCache.makeCacheImageForPageDirty(change.key, page: change.value.page);
-        _magnifierImageCache.makeCacheImageForPageDirty(change.key, page: change.value.page);
+        final status = change.value;
+        final metadataOnly = status is PdfPageStatusModified && !status.isContentChanged;
+        _imageCache.makeCacheImageForPageDirty(change.key, page: metadataOnly ? status.page : null);
+        _magnifierImageCache.makeCacheImageForPageDirty(change.key, page: metadataOnly ? status.page : null);
         _canvasLinkPainter.releaseLinksForPage(change.key);
         _textCache?.invalidate(change.key);
+        _textSelectionIndexes.invalidate(change.key);
       }
       // Only drop the selection if one of the changed pages is actually part of it;
       // otherwise incremental loading of unrelated pages would keep clearing it.
@@ -949,7 +967,9 @@ class _PdfViewerState extends State<PdfViewer>
                                           // PointerDeviceKind.trackpad is intentionally not included here
                                           PointerDeviceKind.mouse,
                                           PointerDeviceKind.stylus,
-                                          PointerDeviceKind.touch,
+                                          // Reserve touch for panning from the first pointer down in automatic mode.
+                                          if (widget.params.textSelectionParams?.enableSelectionHandles == false)
+                                            PointerDeviceKind.touch,
                                           PointerDeviceKind.invertedStylus,
                                         },
                                         child: CustomPaint(
@@ -2393,14 +2413,6 @@ class _PdfViewerState extends State<PdfViewer>
   /// [_CustomPainter] calls the function to paint PDF pages.
   void _paintPages(ui.Canvas canvas, ui.Size size) {
     if (!_initialized || !widget.params.isVisible) return;
-    if (_selPartMoving == _TextSelectionPart.none || _magnifierRect == null) {
-      for (final image in [
-        ..._magnifierImageCache.pageImages.values,
-        ..._magnifierImageCache.pageImagesPartial.values,
-      ]) {
-        image.budgetEntry?.touch(isPinned: false, isNeeded: false);
-      }
-    }
     _updateTextCachePins();
     final visibleRect = _visibleRect;
     // Only scrolling sets the direction: a zoom restarts the measure, and small corrections are ignored.
@@ -2425,7 +2437,19 @@ class _PdfViewerState extends State<PdfViewer>
   }
 
   void _onImageBudgetChanged() {
-    if (mounted && widget.params.isVisible) _invalidate();
+    final maximumBytes = _imageBudget.maximumBytes;
+    final needsUpdate =
+        _imageBudgetEvictedOwnImage ||
+        _imageCache.isWaitingForBudget ||
+        _magnifierImageCache.isWaitingForBudget ||
+        maximumBytes != _lastImageBudgetMaximumBytes;
+    _lastImageBudgetMaximumBytes = maximumBytes;
+    _imageBudgetEvictedOwnImage = false;
+    // The next paint establishes which requests still need room. A ready viewer does not rebuild merely
+    // because another owner committed or released an image in the shared budget.
+    _imageCache.isWaitingForBudget = false;
+    _magnifierImageCache.isWaitingForBudget = false;
+    if (needsUpdate && mounted && widget.params.isVisible) _invalidate();
   }
 
   void _updateTextCachePins({bool keepVisible = true, bool keepSelection = true}) {
@@ -2455,7 +2479,8 @@ class _PdfViewerState extends State<PdfViewer>
     bool enableLowResolutionPagePreview = true,
     FilterQuality filterQuality = FilterQuality.high,
   }) {
-    if (!widget.params.isVisible) return;
+    if (!_canRenderCache(cache)) return;
+    cache.isWaitingForBudget = false;
     final unusedPageList = <int>[];
     final previewRequests = <({PdfPage page, double scale, Rect rect})>[];
     final unmeasuredPageList = <int>[];
@@ -2916,9 +2941,9 @@ class _PdfViewerState extends State<PdfViewer>
     }
     if (toMeasure.isEmpty) return;
 
-    // Deliberately not serialised. reloadPages reads the page list *after* its
-    // await and writes it back synchronously, so concurrent calls cannot clobber
-    // one another. Queueing them would mean one slow page -- a measurement that
+    // Deliberately not serialised here. Metadata loaders apply their results to
+    // the current page snapshot without overwriting concurrent edits. Queueing
+    // them here would mean one slow page -- a measurement that
     // faults a block and waits on the network -- holding up every other visible
     // page behind it, which shows up as a screen of blank pages instead of one.
     Future.microtask(() async {
@@ -2940,7 +2965,7 @@ class _PdfViewerState extends State<PdfViewer>
         final before = Pdfrx.debugLazyLoading
             ? {for (final n in pending) n: _fmtPageSize(document.pages[n - 1])}
             : null;
-        await document.reloadPages(pageNumbersToReload: pending);
+        await document.loadPageMetadata(pageNumbers: pending);
         if (Pdfrx.debugLazyLoading && mounted && _document == document) {
           final changed = <String>[];
           for (final n in pending) {
@@ -3095,6 +3120,7 @@ class _PdfViewerState extends State<PdfViewer>
     if (!keepSelection) _clearTextSelections(invalidate: false);
     _updateTextCachePins(keepVisible: keepVisible, keepSelection: keepSelection);
     _textCache?.clear(keepPinned: true);
+    _textSelectionIndexes.clear();
     _canvasLinkPainter.resetAll();
     _releaseCachedImages(keepVisible: keepVisible && widget.params.isVisible);
   }
@@ -3123,11 +3149,16 @@ class _PdfViewerState extends State<PdfViewer>
     PdfImageReservation reservation, {
     bool partial = false,
   }) {
+    if (!_canRenderCache(cache)) {
+      image.dispose();
+      return false;
+    }
     final entry = reservation.commit(
       retainedBytes: image.width * image.height * 8,
       isPinned: cache.visiblePageNumbers.contains(pageNumber),
       isNeeded: true,
       onEvict: () {
+        _imageBudgetEvictedOwnImage = true;
         if (partial) {
           if (identical(cache.pageImagesPartial[pageNumber], image)) cache.pageImagesPartial.remove(pageNumber);
         } else {
@@ -3137,6 +3168,7 @@ class _PdfViewerState extends State<PdfViewer>
       },
     );
     if (entry == null) {
+      cache.isWaitingForBudget = true;
       image.dispose();
       return false;
     }
@@ -3146,7 +3178,7 @@ class _PdfViewerState extends State<PdfViewer>
 
   /// Returns whether the request waits for pageImageCachingDelay.
   bool _requestPagePreviewImageCached(_PdfPageImageCache cache, PdfPage page, double scale, {bool defer = false}) {
-    if (!widget.params.isVisible) return false;
+    if (!_canRenderCache(cache)) return false;
     final width = page.width * scale;
     final height = page.height * scale;
     if (width < 1 || height < 1) return false;
@@ -3175,7 +3207,7 @@ class _PdfViewerState extends State<PdfViewer>
     double height,
     double scale,
   ) async {
-    if (!mounted || !widget.params.isVisible) return;
+    if (!_canRenderCache(cache)) return;
     if (!_canRetryRender(cache.previewRenderFailures, page.pageNumber, scale)) return;
     final requestedScale = scale;
     final prev = cache.pageImages[page.pageNumber];
@@ -3212,9 +3244,15 @@ class _PdfViewerState extends State<PdfViewer>
           final reservable = _imageBudget.reservableBytes(keepNeeded: true) + (prev?.budgetEntry?.bytes ?? 0);
           // Measured on the unrounded size, so that the rounded-down result always fits.
           final fit = bytes <= reservable ? 1.0 : sqrt(reservable / (width * height * 12));
-          if (fit < 1 && (fit < 0.5 || _imageBudget.pendingBytes > 0)) return;
+          if (fit < 1 && (fit < 0.5 || _imageBudget.pendingBytes > 0)) {
+            cache.isWaitingForBudget = true;
+            return;
+          }
           // A shrunk preview is replaced only by a clearly sharper one, so that freed room cannot cause churn.
-          if (fit < 1 && prev != null && !prev.isDirty && prev.scale <= scale && scale * fit < prev.scale * 1.1) return;
+          if (fit < 1 && prev != null && !prev.isDirty && prev.scale <= scale && scale * fit < prev.scale * 1.1) {
+            cache.isWaitingForBudget = true;
+            return;
+          }
           if (fit < 1) {
             width *= fit;
             height *= fit;
@@ -3228,7 +3266,10 @@ class _PdfViewerState extends State<PdfViewer>
           allowOverBudget: cache.visiblePageNumbers.contains(page.pageNumber) && _onlyPrefetchesPending,
           keepNeeded: priority == PdfPageRenderPriority.low,
         );
-        if (reservation == null) return;
+        if (reservation == null) {
+          cache.isWaitingForBudget = true;
+          return;
+        }
         ui.Image? rendered;
         try {
           rendered = await page.renderForDisplay(
@@ -3305,7 +3346,7 @@ class _PdfViewerState extends State<PdfViewer>
     }
   }
 
-  /// Requests the partial image of the visible part of [page] unless the cached one already matches.
+  /// Requests a partial covering the visible part of [page], reusing cached or pending coverage when possible.
   ///
   /// Returns the wanted rectangle and scale, or null when no partial image can be requested.
   _PartialImageRequestStatus? _requestRealSizePartialImage(
@@ -3315,26 +3356,42 @@ class _PdfViewerState extends State<PdfViewer>
     Rect targetRect,
     double visibleArea,
   ) {
-    if (!mounted || !widget.params.isVisible) return null;
+    if (!_canRenderCache(cache)) return null;
     final pageRect = _layout!.pageLayouts[page.pageNumber - 1];
-    final rect = pageRect.intersect(targetRect);
-    scale = _boundedRenderingScale(scale, rect.width, rect.height, sharedArea: visibleArea);
+    final visibleRect = pageRect.intersect(targetRect);
+    scale = _boundedRenderingScale(scale, visibleRect.width, visibleRect.height, sharedArea: visibleArea);
+    if (visibleRect.width < 1 || visibleRect.height < 1) return null;
+    final exact = partialRenderingRegion(pageRect, visibleRect, scale);
+    if (exact != null && (exact.width < 1 || exact.height < 1)) return null;
+    // Extra pixels share the visible pages' limit; they cannot lower the visible region's rendering scale.
+    final maximumBytes = min(_imageBudget.maximumBytes, widget.params.maxImageBytesCachedOnMemory);
+    final share = visibleArea > 0 ? visibleRect.width * visibleRect.height / visibleArea : 0.0;
+    final maximumPixels = max(exact?.pixels ?? 0, (maximumBytes / 12 * share).floor());
+    bool covers(PartialRenderingRegion region) =>
+        region.pixels <= maximumPixels && region.covers(pageRect, visibleRect, scale);
+
     final prev = cache.pageImagesPartial[page.pageNumber];
-    if (prev != null && !prev.isDirty && prev.rect == rect && prev.scale == scale) {
-      return (rect: rect, scale: scale, isCurrent: true);
+    if (prev != null && !prev.isDirty && covers(prev.region)) {
+      // A pending replacement from an excursion outside this region must not replace it after panning back.
+      cache.cancelPendingPartialRendering(page.pageNumber);
+      return (rect: prev.rect, scale: scale, isCurrent: true);
     }
-    if (rect.width < 1 || rect.height < 1) return null;
-    // A sliver narrower than a pixel produces no image (see _createRealSizePartialImage); it is still requested as
-    // before, but no partial image is wanted for it.
-    final pixels = scaleRectForRendering(rect.translate(-pageRect.left, -pageRect.top), scale);
-    final status = pixels != null && (pixels.width < 1 || pixels.height < 1)
-        ? null
-        : (rect: rect, scale: scale, isCurrent: false);
-    if (!_canRetryRender(cache.partialRenderFailures, page.pageNumber, (rect: rect, scale: scale))) return status;
     final pending = cache.pageImagePartialRenderingRequests[page.pageNumber];
-    if (pending != null && pending.rect == rect && pending.scale == scale && !pending.cancellationToken.isCanceled) {
-      return status;
+    if (pending != null && !pending.cancellationToken.isCanceled && covers(pending.region)) {
+      return (rect: pending.region.rect, scale: scale, isCurrent: false);
     }
+    final failed = cache.partialRenderFailures[page.pageNumber]?.key;
+    final region = failed != null && covers(failed)
+        ? failed
+        : partialRenderingRegion(
+            pageRect,
+            visibleRect,
+            scale,
+            maximumPixels: min(maximumPixels, _imageBudget.reservableBytes() ~/ 12),
+          );
+    if (region == null) return null;
+    final status = (rect: region.rect, scale: scale, isCurrent: false);
+    if (!_canRetryRender(cache.partialRenderFailures, page.pageNumber, region)) return status;
 
     cache.pageImagePartialRenderingRequests[page.pageNumber]?.cancel();
 
@@ -3344,8 +3401,8 @@ class _PdfViewerState extends State<PdfViewer>
       Timer(widget.params.behaviorControlParams.partialImageLoadingDelay, () async {
         if (cache.pageImagePartialRenderingRequests[page.pageNumber] != request) return;
         try {
-          if (!mounted || !widget.params.isVisible || cancellationToken.isCanceled) return;
-          final newImage = await _createRealSizePartialImage(cache, page, scale, rect, cancellationToken);
+          if (!_canRenderCache(cache) || cancellationToken.isCanceled) return;
+          final newImage = await _createRealSizePartialImage(cache, page, region, cancellationToken);
           if (newImage != null && cache.pageImagePartialRenderingRequests[page.pageNumber] == request) {
             cache.pageImagesPartial.remove(page.pageNumber)?.dispose();
             cache.pageImagesPartial[page.pageNumber] = newImage;
@@ -3364,8 +3421,7 @@ class _PdfViewerState extends State<PdfViewer>
         }
       }),
       cancellationToken,
-      rect,
-      scale,
+      region,
     );
     cache.pageImagePartialRenderingRequests[page.pageNumber] = request;
     return status;
@@ -3374,28 +3430,29 @@ class _PdfViewerState extends State<PdfViewer>
   Future<_PdfImageWithScaleAndRect?> _createRealSizePartialImage(
     _PdfPageImageCache cache,
     PdfPage page,
-    double scale,
-    Rect rect,
+    PartialRenderingRegion region,
     PdfPageRenderCancellationToken cancellationToken,
   ) async {
-    if (!mounted || cancellationToken.isCanceled) return null;
+    bool isCurrent() =>
+        _canRenderCache(cache) &&
+        !cancellationToken.isCanceled &&
+        page.pageNumber <= _layout!.pageLayouts.length &&
+        _layout!.pageLayouts[page.pageNumber - 1] == region.pageRect;
+    if (!isCurrent()) return null;
     // Recorded for PdfViewerController.visibleRenderState when no image can be produced for this request.
     void recordFailure() {
       if (mounted && widget.params.isVisible && !cancellationToken.isCanceled) {
-        _recordRenderFailure(cache.partialRenderFailures, page.pageNumber, (rect: rect, scale: scale));
+        _recordRenderFailure(cache.partialRenderFailures, page.pageNumber, region);
       }
     }
 
-    final pageRect = _layout!.pageLayouts[page.pageNumber - 1];
-    final inPageRect = rect.translate(-pageRect.left, -pageRect.top);
-    final scaledRect = scaleRectForRendering(inPageRect, scale);
-    final fullWidth = pageRect.width * scale;
-    final fullHeight = pageRect.height * scale;
-    if (scaledRect == null || !fullWidth.isFinite || !fullHeight.isFinite) {
+    final fullWidth = region.pageRect.width * region.scale;
+    final fullHeight = region.pageRect.height * region.scale;
+    if (!fullWidth.isFinite || !fullHeight.isFinite) {
       recordFailure();
       return null;
     }
-    final (:x, :y, :width, :height) = scaledRect;
+    final x = region.x, y = region.y, width = region.width, height = region.height;
     // Nothing to render, which is not a failure; see _requestRealSizePartialImage.
     if (width < 1 || height < 1) return null;
 
@@ -3407,7 +3464,10 @@ class _PdfViewerState extends State<PdfViewer>
       width * height * 12,
       allowOverBudget: cache.visiblePageNumbers.contains(page.pageNumber) && _onlyPrefetchesPending,
     );
-    if (reservation == null) return null;
+    if (reservation == null) {
+      cache.isWaitingForBudget = true;
+      return null;
+    }
     try {
       rendered = await page.renderForDisplay(
         x: x,
@@ -3422,13 +3482,13 @@ class _PdfViewerState extends State<PdfViewer>
         cancellationToken: cancellationToken,
         priority: PdfPageRenderPriority.high,
       );
-      if (rendered == null || !mounted || cancellationToken.isCanceled) {
+      if (rendered == null || !isCurrent()) {
         if (rendered == null && !cancellationToken.isCanceled) recordFailure();
         return null;
       }
-      final image = _PdfImageWithScaleAndRect(rendered, scale, rect, x, y, pageGeometry: _pageGeometryOf(page));
+      final image = _PdfImageWithScaleAndRect(rendered, region, pageGeometry: _pageGeometryOf(page));
       rendered = null;
-      if (!mounted || cancellationToken.isCanceled) {
+      if (!isCurrent()) {
         image.dispose();
         return null;
       }
@@ -4190,22 +4250,8 @@ class _PdfViewerState extends State<PdfViewer>
       final text = _getCachedTextOrDelayLoadText(pageIndex + 1, onTextLoaded: () => _updateTextSelection());
       if (text == null) continue;
       final pt = point.translate(-pageRect.left, -pageRect.top).toPdfPoint(page: page, scaledPageSize: pageRect.size);
-      var d2Min = double.infinity;
-      int? closestIndex;
-      for (var i = 0; i < text.charRects.length; i++) {
-        final charRect = text.charRects[i];
-        if (charRect.containsPoint(pt)) {
-          return PdfTextSelectionPoint(text, i);
-        }
-        final d2 = charRect.distanceSquaredTo(pt);
-        if (d2 < d2Min) {
-          d2Min = d2;
-          closestIndex = i;
-        }
-      }
-      if (closestIndex != null && d2Min <= hitTestMargin * hitTestMargin) {
-        return PdfTextSelectionPoint(text, closestIndex);
-      }
+      final index = _textSelectionIndexes.forText(text).nearest(text.charRects, pt, maximumDistance: hitTestMargin);
+      if (index != null) return PdfTextSelectionPoint(text, index);
     }
     return null;
   }
@@ -4219,11 +4265,30 @@ class _PdfViewerState extends State<PdfViewer>
   Rect? _anchorBRect;
   Rect? _magnifierRect;
   Rect? _previousMagnifierRect;
+  bool _isMagnifierVisible = false;
   Rect? _contextMenuRect;
   _TextSelectionPart _hoverOn = _TextSelectionPart.none;
 
   bool get enableSelectionHandles =>
       widget.params.textSelectionParams?.enableSelectionHandles ?? _pointerDeviceKind == PointerDeviceKind.touch;
+
+  bool _canRenderCache(_PdfPageImageCache cache) =>
+      mounted && widget.params.isVisible && (identical(cache, _imageCache) || _isMagnifierVisible);
+
+  /// Hiding the overlay ends its work, even while the main viewer remains visible.
+  void _setMagnifierVisible(bool visible) {
+    if (_isMagnifierVisible == visible) return;
+    _isMagnifierVisible = visible;
+    if (visible) return;
+    _magnifierImageCache.cancelAllPendingRenderings();
+    _magnifierImageCache.clearAllRenderFailures();
+    _magnifierImageCache.visiblePageNumbers.clear();
+    _magnifierRect = _previousMagnifierRect = null;
+    // Active requests retain their reservations until their render/decode finally blocks finish.
+    for (final image in [..._magnifierImageCache.pageImages.values, ..._magnifierImageCache.pageImagesPartial.values]) {
+      image.budgetEntry?.touch(isPinned: false, isNeeded: false);
+    }
+  }
 
   List<Widget> _placeTextSelectionWidgets(BuildContext context, Size viewSize, bool isCopyTextEnabled) {
     Widget? createContextMenu(Offset? a, Offset? b, PdfViewerPart contextMenuFor) {
@@ -4257,13 +4322,19 @@ class _PdfViewerState extends State<PdfViewer>
     }
 
     final renderBox = _renderBox;
-    if (!isTextSelectionEnabled || renderBox == null || _textSelA == null || _textSelB == null) {
+    if (!widget.params.isVisible ||
+        !isTextSelectionEnabled ||
+        renderBox == null ||
+        _textSelA == null ||
+        _textSelB == null) {
+      _setMagnifierVisible(false);
       return contextMenuIfNeeded();
     }
 
     final rectA = _documentToRenderBox(_textSelA!.rect, renderBox);
     final rectB = _documentToRenderBox(_textSelB!.rect, renderBox);
     if (rectA == null || rectB == null) {
+      _setMagnifierVisible(false);
       return contextMenuIfNeeded();
     }
 
@@ -4503,6 +4574,8 @@ class _PdfViewerState extends State<PdfViewer>
         _magnifierRect = _previousMagnifierRect = null;
       }
     }
+
+    _setMagnifierVisible(magnifier != null);
 
     final showContextMenuAutomatically =
         widget.params.textSelectionParams?.showContextMenuAutomatically ??
@@ -4946,6 +5019,9 @@ class _PdfViewerState extends State<PdfViewer>
     _selectionHandleTicker?.stop();
     _selectionHandleGlobalPosition = null;
     _selPartMoving = _TextSelectionPart.none;
+    if (widget.params.textSelectionParams?.magnifier?.shouldShowMagnifier?.call() != true) {
+      _setMagnifierVisible(false);
+    }
   }
 
   void _cancelSelectionHandleDrag() {
@@ -4988,7 +5064,6 @@ class _PdfViewerState extends State<PdfViewer>
     final strict = _findTextAndIndexForPoint(point);
     if (strict != null) return strict;
     final nearestPage = _pageLayoutIndex!.nearest(point);
-    var distance = double.infinity;
     final pages = _layout!.pageLayouts;
     if (nearestPage == null) return null;
     final text = _getCachedTextOrDelayLoadText(nearestPage + 1);
@@ -4998,24 +5073,8 @@ class _PdfViewerState extends State<PdfViewer>
       page: _document!.pages[nearestPage],
       scaledPageSize: pageRect.size,
     );
-    var index = 0;
-    distance = double.infinity;
-    var top = -double.infinity;
-    var bottom = double.infinity;
-    for (var i = 0; i < text.charRects.length; i++) {
-      final rect = text.charRects[i];
-      top = max(top, rect.top);
-      bottom = min(bottom, rect.bottom);
-      final d = rect.distanceSquaredTo(pt);
-      if (d < distance) {
-        distance = d;
-        index = i;
-      }
-    }
-    // In page margins, select through the page boundary in text order.
-    if (pt.y > top) index = 0;
-    if (pt.y < bottom) index = text.charRects.length - 1;
-    return PdfTextSelectionPoint(text, index);
+    final index = _textSelectionIndexes.forText(text).nearestForHandle(text.charRects, pt);
+    return index == null ? null : PdfTextSelectionPoint(text, index);
   }
 
   void _onSelectionHandlePanStart(_TextSelectionPart handle, DragStartDetails details) {
@@ -5120,6 +5179,7 @@ class _PdfViewerState extends State<PdfViewer>
 
   void _clearTextSelections({bool invalidate = true}) {
     _stopSelectionHandleDrag();
+    _setMagnifierVisible(false);
     _selA = _selB = null;
     _textSelA = _textSelB = null;
     _contextMenuDocumentPosition = null;
@@ -5480,6 +5540,8 @@ class _PdfViewerState extends State<PdfViewer>
 }
 
 class _PdfPageImageCache {
+  /// Whether a request in the current paint or its delayed work could not obtain image memory.
+  bool isWaitingForBudget = false;
   Set<int> visiblePageNumbers = {};
   final pageImages = <int, _PdfImageWithScale>{};
   final pageImageRenderingTimers = <int, Timer>{};
@@ -5493,7 +5555,7 @@ class _PdfPageImageCache {
   final previewRenderFailures = <int, _PdfImageRenderFailure<double>>{};
 
   /// Failed partial requests and their bounded retries, by page number.
-  final partialRenderFailures = <int, _PdfImageRenderFailure<({Rect rect, double scale})>>{};
+  final partialRenderFailures = <int, _PdfImageRenderFailure<PartialRenderingRegion>>{};
 
   void clearRenderFailures(int pageNumber) {
     previewRenderFailures.remove(pageNumber)?.dispose();
@@ -5576,6 +5638,15 @@ class _PdfPageImageCache {
   /// Disposes every image except those of [keep], cancelling their pending renders; see
   /// [PdfViewerController.releaseCachedImages].
   void releaseImagesExcept(Set<int> keep) {
+    // Keeping visible pages also keeps their wait for a reservation. This operation need not cause a paint.
+    if (keep.isEmpty) isWaitingForBudget = false;
+    _releaseImagesWhere((pageNumber) => !keep.contains(pageNumber));
+  }
+
+  /// Releases removed page slots before cache entries are compared with the new layout.
+  void releaseImagesAfter(int lastPageNumber) => _releaseImagesWhere((pageNumber) => pageNumber > lastPageNumber);
+
+  void _releaseImagesWhere(bool Function(int pageNumber) shouldRelease) {
     final pageNumbers = {
       ...pageImages.keys,
       ...pageImagesPartial.keys,
@@ -5586,7 +5657,7 @@ class _PdfPageImageCache {
       ...partialRenderFailures.keys,
     };
     for (final pageNumber in pageNumbers) {
-      if (keep.contains(pageNumber)) continue;
+      if (!shouldRelease(pageNumber)) continue;
       cancelPendingRenderings(pageNumber);
       pageImages.remove(pageNumber)?.dispose();
       pageImagesPartial.remove(pageNumber)?.dispose();
@@ -5615,6 +5686,7 @@ class _PdfPageImageCache {
   }
 
   void cancelAllPendingRenderings() {
+    isWaitingForBudget = false;
     for (final pageNumber in pendingPageNumbers.toList()) {
       cancelPendingRenderings(pageNumber);
     }
@@ -5623,11 +5695,9 @@ class _PdfPageImageCache {
 
   /// Marks the cached bitmaps for [pageNumber] as needing a re-render.
   ///
-  /// When [page] is given, bitmaps already rendered from that same geometry are
-  /// left alone: re-rendering them would burn a full page render on the worker
-  /// isolate to produce a pixel-identical image. This matters under on-demand
-  /// measurement, where every page raises a status change as its estimated size
-  /// is replaced -- usually by the very same size.
+  /// [page] must only be supplied for a metadata-only update. Bitmaps rendered
+  /// from that same geometry can then be retained after progressive measurement.
+  /// Content reloads and page moves invalidate images regardless of geometry.
   void makeCacheImageForPageDirty(int pageNumber, {PdfPage? page}) {
     final geometry = page == null ? null : _pageGeometryOf(page);
     bool stillValid(_PdfImageWithScale image) => geometry != null && image.pageGeometry == geometry;
@@ -5707,11 +5777,10 @@ class _PdfImageRenderFailure<K> {
 }
 
 class _PdfPartialImageRenderingRequest {
-  _PdfPartialImageRenderingRequest(this.timer, this.cancellationToken, this.rect, this.scale);
+  _PdfPartialImageRenderingRequest(this.timer, this.cancellationToken, this.region);
   final Timer timer;
   final PdfPageRenderCancellationToken cancellationToken;
-  final Rect rect;
-  final double scale;
+  final PartialRenderingRegion region;
 
   void cancel() {
     timer.cancel();
@@ -5802,15 +5871,18 @@ class _PdfImageWithScale {
 }
 
 class _PdfImageWithScaleAndRect extends _PdfImageWithScale {
-  _PdfImageWithScaleAndRect(super.image, super.scale, this.rect, this.left, this.top, {super.pageGeometry});
-  final Rect rect;
-  final int left;
-  final int top;
+  _PdfImageWithScaleAndRect(ui.Image image, this.region, {super.pageGeometry}) : super(image, region.scale);
+  final PartialRenderingRegion region;
+  Rect get rect => region.rect;
+  int get left => region.x;
+  int get top => region.y;
 
   int get bottom => top + height;
   int get right => left + width;
 
   void draw(Canvas canvas, [FilterQuality filterQuality = FilterQuality.low, ColorFilter? colorFilter]) {
+    canvas.save();
+    canvas.clipRect(region.pageRect);
     canvas.drawImageRect(
       image,
       Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
@@ -5819,6 +5891,7 @@ class _PdfImageWithScaleAndRect extends _PdfImageWithScale {
         ..filterQuality = filterQuality
         ..colorFilter = colorFilter,
     );
+    canvas.restore();
   }
 
   void drawNoScale(Canvas canvas, int x, int y, [FilterQuality filterQuality = FilterQuality.low]) {

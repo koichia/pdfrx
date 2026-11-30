@@ -2,6 +2,7 @@ import 'pdf_document.dart';
 import 'pdf_image.dart';
 import 'pdf_link.dart';
 import 'pdf_page.dart';
+import 'pdf_page_image_object.dart';
 import 'pdf_text.dart';
 
 /// Proxy interface for [PdfPage].
@@ -42,7 +43,7 @@ extension PdfPageProxyExtension on PdfPage {
 }
 
 /// PDF page wrapper that renumbers the page number.
-class PdfPageRenumbered implements PdfPageProxy {
+class PdfPageRenumbered implements PdfPageProxy, PdfPageSearchTextSource {
   PdfPageRenumbered(PdfPage basePage, {required this.pageNumber})
     : basePage = basePage.unwrapUntil((p) => p is! PdfPageRenumbered)!;
 
@@ -78,6 +79,12 @@ class PdfPageRenumbered implements PdfPageProxy {
   Future<PdfPageRawText?> loadText() => basePage.loadText();
 
   @override
+  Future<List<PdfPageImageObject>> loadImages() => basePage.loadImages();
+
+  @override
+  Future<String?> loadSearchTextUncached() => basePage.loadSearchText();
+
+  @override
   Future<PdfImage?> render({
     int x = 0,
     int y = 0,
@@ -108,7 +115,7 @@ class PdfPageRenumbered implements PdfPageProxy {
 }
 
 /// PDF page wrapper that applies an absolute rotation to the base page.
-class PdfPageRotated implements PdfPageProxy {
+class PdfPageRotated implements PdfPageProxy, PdfPageSearchTextSource {
   PdfPageRotated(PdfPage basePage, this.rotation) : basePage = basePage.unwrapUntil((p) => p is! PdfPageRotated)!;
 
   @override
@@ -181,6 +188,12 @@ class PdfPageRotated implements PdfPageProxy {
   Future<PdfPageRawText?> loadText() => basePage.loadText();
 
   @override
+  Future<String?> loadSearchTextUncached() => basePage.loadSearchText();
+
+  @override
   Future<List<PdfLink>> loadLinks({bool compact = false, bool enableAutoLinkDetection = true}) =>
       basePage.loadLinks(compact: compact, enableAutoLinkDetection: enableAutoLinkDetection);
+
+  @override
+  Future<List<PdfPageImageObject>> loadImages() => basePage.loadImages();
 }
