@@ -27,6 +27,7 @@ import 'internals/page_link_loader.dart';
 import 'internals/pdf_error_widget.dart';
 import 'internals/pdf_viewer_key_handler.dart';
 import 'internals/text_selection_index.dart';
+import 'internals/text_semantics_cache.dart';
 import 'internals/widget_size_sniffer.dart';
 import 'layout/pdf_fit_mode.dart';
 import 'layout/pdf_page_layout_strategy.dart';
@@ -38,7 +39,23 @@ import 'pdf_viewer_layout_metrics.dart';
 import 'pdf_viewer_params.dart';
 import 'scroll_interaction/pdf_viewer_scroll_interaction_delegate.dart';
 import 'sizing/pdf_viewer_size_delegate.dart';
+import 'sizing/pdf_viewer_size_delegate_legacy.dart';
+import 'sizing/pdf_viewer_size_delegate_smart.dart';
 import 'zoom_steps/pdf_viewer_zoom_steps_delegate.dart';
+
+// A shared listenable notifies every viewer synchronously when this particular reload publishes.
+final _fontReloadSource = Object();
+
+@internal
+void invalidateSearchHighlights(PdfViewerController? controller) {
+  if (controller == null) return;
+  // Subclasses can customize invalidation, including controllers without an attached viewer.
+  if (controller.runtimeType == PdfViewerController) {
+    controller._state._invalidate();
+  } else {
+    controller.invalidate();
+  }
+}
 
 /// A widget to display PDF document.
 ///
@@ -254,7 +271,6 @@ class _PdfViewerState extends State<PdfViewer>
   PdfViewerController? _controller;
   late final _txController = _PdfViewerTransformationController(this);
   late final AnimationController _animController;
-  Animation<Matrix4>? _animGoTo;
   int _animationResettingGuard = 0;
 
   PdfDocument? _document;
@@ -300,6 +316,7 @@ class _PdfViewerState extends State<PdfViewer>
   final _updateStream = BehaviorSubject<Matrix4>();
 
   final _textSelectionIndexes = TextSelectionIndexCache();
+  final _textSemanticsCache = PdfTextSemanticsCache();
   PdfPageTextCache? _textCache;
   PdfPageTextCacheLease? _textCacheLease;
   ({int? first, int? last, List<int> visible})? _textCachePins;
@@ -392,7 +409,11 @@ class _PdfViewerState extends State<PdfViewer>
   @override
   void didUpdateWidget(covariant PdfViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _layoutDirty = true;
+    _layoutDirty =
+        _layoutDirty ||
+        widget.params.layoutStrategy != oldWidget.params.layoutStrategy ||
+        widget.params.boundaryMargin != oldWidget.params.boundaryMargin ||
+        (widget.params.paging != null) != (oldWidget.params.paging != null);
     if (widget.params.linkHandlerParams?.enableAutoLinkDetection !=
         oldWidget.params.linkHandlerParams?.enableAutoLinkDetection) {
       _canvasLinkPainter.resetAll();
@@ -515,6 +536,8 @@ class _PdfViewerState extends State<PdfViewer>
     }
 
     _documentGeneration++;
+    if (_animController.isAnimating) _animController.stop();
+    _retargetNavigation = null;
 
     if (Pdfrx.debugLazyLoading) {
       final listenable = widget.documentRef.resolveListenable();
@@ -540,13 +563,20 @@ class _PdfViewerState extends State<PdfViewer>
     _textCacheLease = null;
     _textCachePins = null;
     _textCache = null;
+    _textSemanticsCache.clear();
     _textSelectionIndexes.clear();
     _pendingTextLoads.clear();
     _clearTextSelections(invalidate: false);
     _pagesBeingMeasured.clear();
     _measurementFailures.clear();
+    final preserveFontReloadPage =
+        currentDocument != null &&
+        _pageNumber != null &&
+        _documentRefKey == widget.documentRef.key &&
+        _document != null &&
+        identical((Zone.current[_fontReloadSource] as WeakReference<PdfDocument>?)?.target, _document);
+    _initialPageNumber = preserveFontReloadPage ? _clampInitialPageNumber(currentDocument, _pageNumber!) : null;
     _pageNumber = null;
-    _initialPageNumber = null;
     // Wake any load-finished wait for the previous document; it sees _document change and bails out.
     _completeInitialPageImageWaiter();
     _documentLoadFinishedNotified = false;
@@ -777,6 +807,7 @@ class _PdfViewerState extends State<PdfViewer>
         _canvasLinkPainter.releaseLinksForPage(change.key);
         _textCache?.invalidate(change.key);
         _textSelectionIndexes.invalidate(change.key);
+        _textSemanticsCache.invalidatePage(change.key);
       }
       // Only drop the selection if one of the changed pages is actually part of it;
       // otherwise incremental loading of unrelated pages would keep clearing it.
@@ -1095,6 +1126,10 @@ class _PdfViewerState extends State<PdfViewer>
     _viewSize = viewSize;
     if (isViewSizeChanged) _layoutDirty = true;
     final isLayoutChanged = _relayoutPages();
+    if (_retargetNavigation != null && oldSnapshot.layout?.pageLayouts.length != _layout?.pageLayouts.length) {
+      _animController.stop();
+      _retargetNavigation = null;
+    }
 
     _recalculateMetrics();
     _calcZoomStopTable();
@@ -1164,6 +1199,14 @@ class _PdfViewerState extends State<PdfViewer>
 
         callOnViewerSizeChanged();
       });
+    } else if (isLayoutChanged &&
+        !isViewSizeChanged &&
+        _retargetNavigation != null &&
+        (_sizeDelegate.runtimeType == PdfViewerSizeDelegateLegacy ||
+            _sizeDelegate.runtimeType == PdfViewerSizeDelegateSmart) &&
+        _layout!.pageLayouts.length == oldSnapshot.layout?.pageLayouts.length) {
+      // Re-anchoring would cancel the running jump; move it with its pages instead.
+      _txController.runWithDeferredNotifications(() => _retargetNavigation!(oldSnapshot.layout!));
     } else if (isLayoutChanged && !isViewSizeChanged) {
       // Page sizes changed under the viewer (e.g. progressive loading measured pages above the current one). Re-anchor
       // within this frame: deferring it to a microtask paints one frame of the old matrix over the new layout, and the
@@ -1874,6 +1917,10 @@ class _PdfViewerState extends State<PdfViewer>
   /// Last page number that is explicitly requested to go to.
   int? _gotoTargetPageNumber;
 
+  /// Moves the running page-targeted animation from the given previous layout to the current one, or null if no
+  /// such animation runs.
+  void Function(PdfPageLayout oldLayout)? _retargetNavigation;
+
   bool _onKey(PdfViewerKeyHandlerParams params, LogicalKeyboardKey key, bool isRealKeyPress) {
     final result = widget.params.onKey?.call(params, key, isRealKeyPress);
     if (result != null) {
@@ -2275,9 +2322,9 @@ class _PdfViewerState extends State<PdfViewer>
 
       final children = <Widget>[];
       final text = _getCachedTextOrDelayLoadText(page.pageNumber);
-      if (text != null && text.fullText.trim().isNotEmpty && text.charRects.isNotEmpty) {
+      if (text != null && text.fullText.isNotEmpty && text.charRects.isNotEmpty) {
         var lineIndex = 0;
-        for (final line in _enumerateTextSemanticsLines(text)) {
+        for (final line in _textSemanticsCache.lines(text)) {
           final lineRect = line.bounds.toRectInDocument(page: page, pageRect: pageRect);
           final rectExternal = _documentToRenderBox(lineRect, renderBox);
           if (rectExternal == null || rectExternal.isEmpty) continue;
@@ -2351,28 +2398,6 @@ class _PdfViewerState extends State<PdfViewer>
     }
 
     return widgets;
-  }
-
-  Iterable<({String text, PdfRect bounds, PdfTextDirection direction})> _enumerateTextSemanticsLines(
-    PdfPageText pageText,
-  ) sync* {
-    var lineStart = 0;
-    for (var i = 0; i <= pageText.fullText.length; i++) {
-      if (i < pageText.fullText.length && pageText.fullText.codeUnitAt(i) != 0x0a) continue;
-
-      final lineEnd = i;
-      if (lineStart < lineEnd) {
-        final lineText = pageText.fullText.substring(lineStart, lineEnd).trim();
-        if (lineText.isNotEmpty) {
-          yield (
-            text: lineText,
-            bounds: pageText.charRects.boundingRect(start: lineStart, end: lineEnd),
-            direction: pageText.getFragmentForTextIndex(lineStart)?.direction ?? PdfTextDirection.ltr,
-          );
-        }
-      }
-      lineStart = i + 1;
-    }
   }
 
   TextDirection _toFlutterTextDirection(PdfTextDirection direction) {
@@ -2701,7 +2726,19 @@ class _PdfViewerState extends State<PdfViewer>
       // for every page in the cache extent even when nothing can select it --
       // and on a scanned document that means parsing the entire content stream,
       // on the same worker isolate the render needs, to return zero fragments.
-      final text = isTextSelectionEnabled ? _getCachedTextOrDelayLoadText(page.pageNumber) : null;
+      // Only pages that are visible when their text arrives repaint: when the cache extent has more
+      // pages than the text cache holds, repainting for the others evicts and reloads them in an
+      // endless loop. Visibility is checked on completion because a page can scroll into view while
+      // its prefetch is still pending, and later requests share that pending load.
+      final pageNumber = page.pageNumber;
+      final text = isTextSelectionEnabled
+          ? _getCachedTextOrDelayLoadText(
+              pageNumber,
+              onTextLoaded: () {
+                if (cache.visiblePageNumbers.contains(pageNumber)) _invalidate();
+              },
+            )
+          : null;
       if (text != null) {
         final selectionInPage = _loadTextSelectionForPageNumber(page.pageNumber);
         if (selectionInPage != null) {
@@ -3120,6 +3157,7 @@ class _PdfViewerState extends State<PdfViewer>
     if (!keepSelection) _clearTextSelections(invalidate: false);
     _updateTextCachePins(keepVisible: keepVisible, keepSelection: keepSelection);
     _textCache?.clear(keepPinned: true);
+    _textSemanticsCache.clear();
     _textSelectionIndexes.clear();
     _canvasLinkPainter.resetAll();
     _releaseCachedImages(keepVisible: keepVisible && widget.params.isVisible);
@@ -3638,16 +3676,21 @@ class _PdfViewerState extends State<PdfViewer>
     return _calcMatrixFor(rect.center, zoom: zoom, viewSize: _viewSize!);
   }
 
-  Matrix4 _calcMatrixForArea({required Rect rect, double? zoomMax, double? margin, PdfPageAnchor? anchor}) =>
-      _calcMatrixForRect(
-        _calcRectForArea(rect: rect, anchor: anchor ?? widget.params.pageAnchor),
-        zoomMax: zoomMax,
-        margin: margin,
-      );
+  Matrix4 _calcMatrixForArea({
+    required Rect rect,
+    double? zoomMax,
+    double? margin,
+    PdfPageAnchor? anchor,
+    double? startZoom,
+  }) => _calcMatrixForRect(
+    _calcRectForArea(rect: rect, anchor: anchor ?? widget.params.pageAnchor, startZoom: startZoom),
+    zoomMax: zoomMax,
+    margin: margin,
+  );
 
   /// The function calculate the rectangle which should be shown in the view.
-  Rect _calcRectForArea({required Rect rect, required PdfPageAnchor anchor}) {
-    final viewSize = _visibleRect.size;
+  Rect _calcRectForArea({required Rect rect, required PdfPageAnchor anchor, double? startZoom}) {
+    final viewSize = startZoom == null ? _visibleRect.size : _viewSize! / startZoom;
     final w = min(rect.width, viewSize.width);
     final h = min(rect.height, viewSize.height);
     switch (anchor) {
@@ -3686,11 +3729,11 @@ class _PdfViewerState extends State<PdfViewer>
   /// "page margin" is needed so the layout, size delegate, navigation, and fit-zoom all agree.
   double get _pageMargin => _layout?.margin ?? 0.0;
 
-  Matrix4 _calcMatrixForPage({required int pageNumber, PdfPageAnchor? anchor}) {
+  Matrix4 _calcMatrixForPage({required int pageNumber, PdfPageAnchor? anchor, double? startZoom}) {
     final effectiveAnchor = anchor ?? widget.params.pageAnchor;
     final pageRect = _layout!.pageLayouts[pageNumber - 1].inflate(_pageMargin);
     if (effectiveAnchor == PdfPageAnchor.center) {
-      return _calcMatrixFor(pageRect.center, zoom: _currentZoom, viewSize: _viewSize!);
+      return _calcMatrixFor(pageRect.center, zoom: startZoom ?? _currentZoom, viewSize: _viewSize!);
     }
 
     final boundaryMargin = anchor == null ? _adjustedBoundaryMargins : widget.params.boundaryMargin ?? EdgeInsets.zero;
@@ -3699,7 +3742,12 @@ class _PdfViewerState extends State<PdfViewer>
     // unless the caller explicitly requested an anchor.
     final targetRect = boundaryMargin.inflateRectIfFinite(pageRect);
 
-    return _calcMatrixForArea(rect: targetRect, anchor: effectiveAnchor, zoomMax: _currentZoom);
+    return _calcMatrixForArea(
+      rect: targetRect,
+      anchor: effectiveAnchor,
+      zoomMax: startZoom ?? _currentZoom,
+      startZoom: startZoom,
+    );
   }
 
   Rect _calcRectForRectInsidePage({required int pageNumber, required PdfRect rect}) {
@@ -3709,14 +3757,21 @@ class _PdfViewerState extends State<PdfViewer>
     return area.translate(pageRect.left, pageRect.top);
   }
 
-  Matrix4 _calcMatrixForRectInsidePage({required int pageNumber, required PdfRect rect, PdfPageAnchor? anchor}) {
+  Matrix4 _calcMatrixForRectInsidePage({
+    required int pageNumber,
+    required PdfRect rect,
+    PdfPageAnchor? anchor,
+    double? startZoom,
+  }) {
     return _calcMatrixForArea(
       rect: _calcRectForRectInsidePage(pageNumber: pageNumber, rect: rect),
+      startZoom: startZoom,
       anchor: anchor,
     );
   }
 
-  Matrix4? _calcMatrixForDest(PdfDest? dest) {
+  Matrix4? _calcMatrixForDest(PdfDest? dest, {double? startZoom}) {
+    final navigationZoom = startZoom ?? _currentZoom;
     if (dest == null) return null;
     final page = _document!.pages[dest.pageNumber - 1];
     final pageRect = _layout!.pageLayouts[dest.pageNumber - 1];
@@ -3731,7 +3786,7 @@ class _PdfViewerState extends State<PdfViewer>
           final zoom = params.length >= 3
               ? params[2] != null && params[2] != 0.0
                     ? params[2]!
-                    : _currentZoom
+                    : navigationZoom
               : 1.0;
           final hw = _viewSize!.width / 2 / zoom;
           final hh = _viewSize!.height / 2 / zoom;
@@ -3744,15 +3799,15 @@ class _PdfViewerState extends State<PdfViewer>
         break;
       case PdfDestCommand.fit:
       case PdfDestCommand.fitB:
-        return _calcMatrixForPage(pageNumber: dest.pageNumber, anchor: PdfPageAnchor.all);
+        return _calcMatrixForPage(pageNumber: dest.pageNumber, anchor: PdfPageAnchor.all, startZoom: startZoom);
 
       case PdfDestCommand.fitH:
       case PdfDestCommand.fitBH:
         if (params != null && params.length == 1) {
-          final hh = _viewSize!.height / 2 / _currentZoom;
+          final hh = _viewSize!.height / 2 / navigationZoom;
           return _calcMatrixFor(
             pageRect.topLeft.translate(0, calcY(params[0]) + hh),
-            zoom: _currentZoom,
+            zoom: navigationZoom,
             viewSize: _viewSize!,
           );
         }
@@ -3760,10 +3815,10 @@ class _PdfViewerState extends State<PdfViewer>
       case PdfDestCommand.fitV:
       case PdfDestCommand.fitBV:
         if (params != null && params.length == 1) {
-          final hw = _viewSize!.width / 2 / _currentZoom;
+          final hw = _viewSize!.width / 2 / navigationZoom;
           return _calcMatrixFor(
             pageRect.topLeft.translate(calcX(params[0]) + hw, 0),
-            zoom: _currentZoom,
+            zoom: navigationZoom,
             viewSize: _viewSize!,
           );
         }
@@ -3779,6 +3834,7 @@ class _PdfViewerState extends State<PdfViewer>
               calcY(params[1]),
             ).translate(pageRect.left, pageRect.top),
             anchor: PdfPageAnchor.all,
+            startZoom: startZoom,
           );
         }
         break;
@@ -3793,28 +3849,70 @@ class _PdfViewerState extends State<PdfViewer>
     Duration duration = const Duration(milliseconds: 200),
     PdfPageAnchor? anchor,
   }) async {
+    await _animateTo(destination, duration: duration, anchor: anchor);
+  }
+
+  /// Animates to [destination] and returns whether it was reached: false if [destination] is null or a newer
+  /// navigation canceled the animation.
+  ///
+  /// If pages move during the animation (without the page count changing), the destination follows
+  /// the requested page via [resolveDestination], using the zoom at the start of navigation.
+  Future<bool> _animateTo(
+    Matrix4? destination, {
+    Duration duration = const Duration(milliseconds: 200),
+    PdfPageAnchor? anchor,
+    Matrix4? Function()? resolveDestination,
+  }) async {
+    Animation<Matrix4>? animation;
+    void Function(PdfPageLayout)? retarget;
     void update() {
       if (_animationResettingGuard != 0) return;
-      _txController.setValueWithoutNormalization(_animGoTo!.value);
+      _txController.setValueWithoutNormalization(animation!.value);
     }
 
     try {
-      if (destination == null) return; // do nothing
+      if (destination == null) return false;
       _confinedSpread = null;
       _stopInteractiveViewerAnimation();
       _animationResettingGuard++;
       _animController.reset();
       _animationResettingGuard--;
+      _retargetNavigation = null;
       final destinationInSafeRange = _makeMatrixInSafeRange(destination, forceClamp: true, anchor: anchor);
       if (duration == Duration.zero) {
         _txController.setValueWithoutNormalization(destinationInSafeRange);
-        return;
+        return true;
       }
-      _animGoTo = Matrix4Tween(begin: _txController.value, end: destinationInSafeRange).animate(_animController);
-      _animGoTo!.addListener(update);
-      await _animController.animateTo(1.0, duration: duration, curve: Curves.easeInOut);
+      final tween = Matrix4Tween(begin: _txController.value, end: destinationInSafeRange);
+      animation = tween.animate(_animController);
+      animation.addListener(update);
+      if (resolveDestination != null) {
+        final startPageNumber = _pageNumber;
+        _retargetNavigation = retarget = (oldLayout) {
+          // Move the starting frame with its page and resolve the target from the new geometry.
+          Matrix4 follow(Matrix4 m, int? pageNumber) {
+            if (pageNumber == null || pageNumber < 1 || pageNumber > oldLayout.pageLayouts.length) return m;
+            final d = _layout!.pageLayouts[pageNumber - 1].topLeft - oldLayout.pageLayouts[pageNumber - 1].topLeft;
+            return m.clone()..translateByDouble(-d.dx, -d.dy, 0, 1);
+          }
+
+          tween.begin = follow(tween.begin!, startPageNumber);
+          final destination = resolveDestination();
+          if (destination == null) {
+            _animController.stop();
+            return;
+          }
+          tween.end = _makeMatrixInSafeRange(destination, forceClamp: true, anchor: anchor);
+          _txController.setValueWithoutNormalization(animation!.value);
+        };
+      }
+      await _animController.animateTo(1.0, duration: duration, curve: Curves.easeInOut).orCancel;
+      return true;
+    } on TickerCanceled {
+      return false;
     } finally {
-      _animGoTo?.removeListener(update);
+      animation?.removeListener(update);
+      if (retarget != null && identical(_retargetNavigation, retarget)) _retargetNavigation = null;
     }
   }
 
@@ -3878,17 +3976,18 @@ class _PdfViewerState extends State<PdfViewer>
     }
     _gotoTargetPageNumber = pageNumber;
 
-    final pageMatrix = _calcMatrixForPage(pageNumber: targetPageNumber, anchor: anchor);
-    await _goTo(
-      _calcMatrixForClampedToNearestBoundary(
+    final startZoom = _currentZoom;
+    Matrix4 resolve() {
+      final pageMatrix = _calcMatrixForPage(pageNumber: targetPageNumber, anchor: anchor, startZoom: startZoom);
+      return _calcMatrixForClampedToNearestBoundary(
         _snapDestination(pageMatrix, pageNumber: targetPageNumber)!,
         viewSize: _viewSize!,
         anchor: anchor,
-      ),
-      duration: duration,
-      anchor: anchor,
-    );
-    _setCurrentPageNumber(targetPageNumber);
+      );
+    }
+
+    final completed = await _animateTo(resolve(), duration: duration, anchor: anchor, resolveDestination: resolve);
+    if (completed) _setCurrentPageNumber(targetPageNumber);
   }
 
   /// Scrolls/zooms so that the specified PDF document coordinate appears at
@@ -3898,10 +3997,6 @@ class _PdfViewerState extends State<PdfViewer>
     Duration duration = const Duration(milliseconds: 0),
     double? zoom,
   }) async {
-    // Clear any cached partial images to avoid stale tiles after
-    // going to the new matrix
-    _imageCache.releasePartialImages();
-
     zoom = zoom ?? _currentZoom;
     final tx = -documentOffset.dx * zoom;
     final ty = -documentOffset.dy * zoom;
@@ -3920,24 +4015,25 @@ class _PdfViewerState extends State<PdfViewer>
     Duration duration = const Duration(milliseconds: 200),
   }) async {
     _gotoTargetPageNumber = pageNumber;
-    await _goTo(
-      _snapDestination(
-        _calcMatrixForRectInsidePage(pageNumber: pageNumber, rect: rect, anchor: anchor),
-        pageNumber: pageNumber,
-      ),
-      duration: duration,
-      anchor: anchor,
+    final startZoom = _currentZoom;
+    Matrix4? resolve() => _snapDestination(
+      _calcMatrixForRectInsidePage(pageNumber: pageNumber, rect: rect, anchor: anchor, startZoom: startZoom),
+      pageNumber: pageNumber,
     );
-    _setCurrentPageNumber(pageNumber);
+    final completed = await _animateTo(resolve(), duration: duration, anchor: anchor, resolveDestination: resolve);
+    if (completed) _setCurrentPageNumber(pageNumber);
   }
 
   Future<bool> _goToDest(PdfDest? dest, {Duration duration = const Duration(milliseconds: 200)}) async {
-    final m = _calcMatrixForDest(dest);
+    final startZoom = _currentZoom;
+    Matrix4? resolve() =>
+        _snapDestination(_calcMatrixForDest(dest, startZoom: startZoom), pageNumber: dest?.pageNumber);
+    final m = resolve();
     if (m == null) return false;
     if (dest != null) {
       _gotoTargetPageNumber = dest.pageNumber;
     }
-    await _goTo(_snapDestination(m, pageNumber: dest?.pageNumber), duration: duration);
+    if (!await _animateTo(m, duration: duration, resolveDestination: resolve)) return false;
     if (dest != null) {
       _setCurrentPageNumber(dest.pageNumber);
     }
@@ -5599,21 +5695,6 @@ class _PdfPageImageCache {
     if (tokens?.isEmpty ?? false) cancellationTokens.remove(pageNumber);
   }
 
-  void releasePartialImages() {
-    for (final request in pageImagePartialRenderingRequests.values) {
-      request.cancel();
-    }
-    pageImagePartialRenderingRequests.clear();
-    for (final image in pageImagesPartial.values) {
-      image.dispose();
-    }
-    pageImagesPartial.clear();
-    for (final failure in partialRenderFailures.values) {
-      failure.dispose();
-    }
-    partialRenderFailures.clear();
-  }
-
   void releaseAllImages() {
     cancelAllPendingRenderings();
     for (final timer in pageImageRenderingTimers.values) {
@@ -6977,7 +7058,9 @@ class PdfViewerController extends ValueListenable<Matrix4> {
     PdfFontLoadProgressCallback? onProgress,
     bool verbose = true,
   }) {
-    return document.associateFontManager(
+    final associatedDocument = document;
+    final associatedRef = documentRef;
+    return associatedDocument.associateFontManager(
       fontManager,
       onLoadComplete: (result) async {
         if (verbose) {
@@ -6991,12 +7074,16 @@ class PdfViewerController extends ValueListenable<Matrix4> {
             debugPrint('Failed to load font for ${failure.query}: ${failure.error}');
           }
         }
-        if (result.hasLoadedFonts) {
-          // Because the loading operation is asynchronous, the document might be already disposed when the font
-          // loading is completed; in that case, we should not try to reload the document.
-          final listenable = documentRef.resolveListenable();
-          if (listenable.document != null) {
-            await listenable.load(forceReload: true);
+        if (result.hasLoadedFonts &&
+            isReady &&
+            identical(document, associatedDocument) &&
+            documentRef == associatedRef) {
+          final listenable = associatedRef.resolveListenable();
+          if (identical(listenable.document, associatedDocument)) {
+            await runZoned(
+              () => listenable.load(forceReload: true),
+              zoneValues: {_fontReloadSource: WeakReference(associatedDocument)},
+            );
           }
         }
       },

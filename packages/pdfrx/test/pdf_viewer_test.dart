@@ -2331,6 +2331,148 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
   });
 
+  for (final mode in ['page', 'rect', 'destination']) {
+    testWidgets('superseded $mode navigation settles without reporting its old page', (tester) async {
+      final document = _TestDocument(10);
+      addTearDown(document.dispose);
+      final controller = PdfViewerController();
+      final reported = <int?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PdfViewer(
+            PdfDocumentRefDirect(document, autoDispose: false),
+            controller: controller,
+            params: PdfViewerParams(onPageChanged: reported.add),
+          ),
+        ),
+      );
+      await _pumpPaintWork(tester);
+      const duration = Duration(milliseconds: 500);
+      bool? destinationCompleted;
+      final first = switch (mode) {
+        'page' => controller.goToPage(pageNumber: 8, duration: duration),
+        'rect' => controller.goToRectInsidePage(pageNumber: 8, rect: const PdfRect(0, 100, 100, 0), duration: duration),
+        _ =>
+          controller
+              .goToDest(const PdfDest(8, PdfDestCommand.fit, null), duration: duration)
+              .then<void>((ok) => destinationCompleted = ok),
+      };
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      final second = controller.goToPage(pageNumber: 2, duration: duration);
+      await _pumpPaintWork(tester);
+      await Future.wait([first, second]);
+      if (mode == 'destination') expect(destinationCompleted, isFalse);
+      expect(reported, isNot(contains(8)));
+      expect(controller.pageNumber, 2);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('shrinking a document during navigation updates the painted page layout', (tester) async {
+    final document = _TestDocument(10);
+    addTearDown(document.dispose);
+    final controller = PdfViewerController();
+    await tester.pumpWidget(
+      MaterialApp(home: PdfViewer(PdfDocumentRefDirect(document, autoDispose: false), controller: controller)),
+    );
+    await _pumpPaintWork(tester);
+    await controller.goToPage(pageNumber: 3, duration: Duration.zero);
+    final navigation = controller.goToPage(pageNumber: 2, duration: const Duration(milliseconds: 500));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+    document.pages = document.pages.take(3).toList();
+    document._events.add(
+      PdfDocumentPageStatusChangedEvent(
+        document,
+        changes: {1: PdfPageStatusChange.modified(page: document.pages.first)},
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(controller.layout.pageLayouts, hasLength(3));
+    await _pumpPaintWork(tester);
+    await navigation;
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('a late font reload preserves the current page', (tester) async {
+    final documents = <_TestDocument>[];
+    final manager = _GatedFontManager();
+    final controller = PdfViewerController();
+    final ref = PdfDocumentRefByLoader(
+      (_) async {
+        final document = _TestDocument(9);
+        documents.add(document);
+        return document;
+      },
+      key: PdfDocumentRefKey('font-page-loader'),
+      autoDispose: false,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: PdfViewer(ref, controller: controller, fontManager: manager),
+      ),
+    );
+    await _pumpPaintWork(tester);
+    await controller.goToPage(pageNumber: 5, duration: Duration.zero);
+    await _pumpPaintWork(tester);
+    expect(controller.pageNumber, 5);
+    documents.first.reportMissingFonts();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(manager.started.isCompleted, isTrue);
+    manager.release.complete();
+    await _pumpPaintWork(tester);
+    expect(documents, hasLength(2));
+    expect(controller.pageNumber, 5);
+    await ref.resolveListenable().load(forceReload: true);
+    await _pumpPaintWork(tester);
+    expect(controller.pageNumber, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      for (final document in documents) {
+        await document.dispose();
+      }
+    });
+  });
+
+  testWidgets('a late font from a replaced document cannot reload the new document', (tester) async {
+    final first = _TestDocument(1, sourceName: 'font-first');
+    final second = _TestDocument(1, sourceName: 'font-second');
+    final manager = _GatedFontManager();
+    final controller = PdfViewerController();
+    var secondLoads = 0;
+    final firstRef = PdfDocumentRefDirect(first, autoDispose: false);
+    final secondRef = PdfDocumentRefByLoader(
+      (_) async {
+        secondLoads++;
+        return second;
+      },
+      key: PdfDocumentRefKey('font-second-loader'),
+      autoDispose: false,
+    );
+    Widget viewer(PdfDocumentRef ref) => MaterialApp(
+      home: PdfViewer(ref, controller: controller, fontManager: manager),
+    );
+    await tester.pumpWidget(viewer(firstRef));
+    await _pumpPaintWork(tester);
+    first.reportMissingFonts();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(manager.started.isCompleted, isTrue);
+    await tester.pumpWidget(viewer(secondRef));
+    await _pumpPaintWork(tester);
+    expect(controller.document, same(second));
+    manager.release.complete();
+    await _pumpPaintWork(tester);
+    expect(secondLoads, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.runAsync(() async {
+      await first.dispose();
+      await second.dispose();
+    });
+  });
+
   testWidgets('initial page callback failure falls back without stopping loading', (tester) async {
     final document = _TestDocument(9);
     addTearDown(document.dispose);
@@ -2541,6 +2683,122 @@ void main() {
       await tester.pump(const Duration(hours: 1));
     });
   }
+
+  group('pages measured during an animated jump', () {
+    /// Jumps from page 2 to page 8 while pages 4, 5 and 8 are measured [measureAtMs] into the 500 ms animation (or
+    /// before it starts when null); returns where page 8 lands in the view and the reported page changes.
+    Future<(Offset, List<int?>)> jump(
+      WidgetTester tester,
+      String kind, {
+      int? measureAtMs,
+      double? startZoom,
+      bool smart = false,
+      bool paged = false,
+    }) async {
+      final document = _TestDocument(10, loadAllOnProgressive: false, unloadedPageHeight: 400);
+      document.loadPagesForTest([2]);
+      final controller = PdfViewerController();
+      final pageChanges = <int?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PdfViewer(
+            PdfDocumentRefDirect(document, autoDispose: false),
+            controller: controller,
+            initialPageNumber: 2,
+            params: PdfViewerParams(
+              paging: paged ? const PdfPaging() : null,
+              onPageChanged: pageChanges.add,
+              sizeDelegateProvider: smart
+                  ? const PdfViewerSizeDelegateProviderSmart()
+                  : const PdfViewerSizeDelegateProviderLegacy(),
+              behaviorControlParams: const PdfViewerBehaviorControlParams(trailingPageLoadingDelay: Duration(hours: 1)),
+            ),
+          ),
+        ),
+      );
+      await _pumpPaintWork(tester);
+      expect(controller.pageNumber, 2);
+      if (startZoom != null) {
+        await controller.setZoom(controller.visibleRect.center, startZoom, duration: Duration.zero);
+        await _pumpPaintWork(tester);
+      }
+      if (measureAtMs == null) {
+        document.loadPagesForTest([4, 5, 8]);
+        await _pumpPaintWork(tester);
+      }
+      expect(controller.pageNumber, 2);
+      pageChanges.clear();
+      const duration = Duration(milliseconds: 500);
+      unawaited(switch (kind) {
+        'page' => controller.goToPage(pageNumber: 8, duration: duration),
+        'rect' => controller.goToRectInsidePage(pageNumber: 8, rect: const PdfRect(0, 800, 600, 0), duration: duration),
+        _ => controller.goToDest(const PdfDest(8, PdfDestCommand.xyz, [0, 800, null]), duration: duration),
+      });
+      await tester.pump();
+      if (measureAtMs != null) {
+        await tester.pump(Duration(milliseconds: measureAtMs));
+        final targetTop = controller.layout.pageLayouts[7].top;
+        document.loadPagesForTest([4, 5, 8]);
+        await tester.pump();
+        // The layout follows the measured pages at once, while the jump keeps going.
+        expect(controller.layout.pageLayouts[7].top, greaterThan(targetTop));
+      }
+      await _pumpPaintWork(tester);
+      expect(controller.pageNumber, 8);
+      final landing = controller.visibleRect.topLeft - controller.layout.pageLayouts[7].topLeft;
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(hours: 1));
+      await tester.runAsync(document.dispose);
+      return (landing, pageChanges);
+    }
+
+    final cases = [
+      for (final kind in ['page', 'rect', 'dest']) (kind: kind, startZoom: null, smart: false, paged: false),
+      (kind: 'page', startZoom: null, smart: true, paged: false),
+      (kind: 'rect', startZoom: 3.0, smart: false, paged: false),
+      (kind: 'page', startZoom: null, smart: false, paged: true),
+    ];
+    for (final c in cases) {
+      final name = [
+        c.kind,
+        if (c.startZoom != null) 'from zoom ${c.startZoom}',
+        if (c.smart) 'smart',
+        if (c.paged) 'paged',
+      ].join(' ');
+      testWidgets('land a $name jump where it lands without the measurement', (tester) async {
+        // Pages passed on the way are reported in order; the target is reported once, at the end.
+        void expectForwardChanges(List<int?> changes, String reason) {
+          expect(changes, isNotEmpty, reason: reason);
+          expect(changes.last, 8, reason: reason);
+          for (var i = 0; i < changes.length; i++) {
+            expect(changes[i], inInclusiveRange(i == 0 ? 3 : changes[i - 1]! + 1, 8), reason: '$reason: $changes');
+          }
+        }
+
+        final (expected, expectedChanges) = await jump(
+          tester,
+          c.kind,
+          startZoom: c.startZoom,
+          smart: c.smart,
+          paged: c.paged,
+        );
+        expectForwardChanges(expectedChanges, 'measured before the jump');
+        for (final measureAtMs in [50, 250, 450]) {
+          final (landing, changes) = await jump(
+            tester,
+            c.kind,
+            measureAtMs: measureAtMs,
+            startZoom: c.startZoom,
+            smart: c.smart,
+            paged: c.paged,
+          );
+          expect(landing.dx, closeTo(expected.dx, 0.5), reason: 'measured at $measureAtMs ms');
+          expect(landing.dy, closeTo(expected.dy, 0.5), reason: 'measured at $measureAtMs ms');
+          expectForwardChanges(changes, 'measured at $measureAtMs ms');
+        }
+      });
+    }
+  });
 
   testWidgets('pages measured above the current page do not move it for a frame', (tester) async {
     final document = _TestDocument(
@@ -3555,6 +3813,29 @@ PdfViewerParams _sharedBudgetParams(PdfImageCacheBudget budget, {bool isVisible 
 );
 
 double _largePreviewScale(BuildContext context, PdfPage page, PdfViewerController controller, double scale) => 10;
+
+class _GatedFontManager extends PdfFontManager {
+  _GatedFontManager() : super(resolvers: const []);
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<PdfFontLoadResult> loadMissingFonts(
+    Iterable<PdfFontQuery> queries, {
+    PdfFontResolveContext context = const PdfFontResolveContext(),
+    bool reloadFonts = true,
+    PdfFontLoadProgressCallback? onProgress,
+  }) async {
+    started.complete();
+    await release.future;
+    return PdfFontLoadResult(
+      loaded: [PdfLoadedFont(query: queries.first, targetFace: queries.first.face, length: 1)],
+      unresolved: const [],
+      failed: const [],
+      fontsReloaded: true,
+    );
+  }
+}
 
 class _TestFontManager extends PdfFontManager {
   _TestFontManager() : super(resolvers: const []);

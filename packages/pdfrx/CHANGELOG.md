@@ -1,3 +1,23 @@
+# 3.4.2
+
+- Require pdfrx_engine 0.10.4 so document assembly permissions are reported correctly. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 3.4.1
+
+- Honor PDF copy permissions in the viewer by requiring pdfrx_engine 0.10.3 or later. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 3.4.0
+
+- Keep animated navigation aligned with its destination when page dimensions become available during the animation. This applies to page, rectangle, and PDF link destinations with the built-in sizing delegates. [#896](https://github.com/espresso3389/pdfrx/pull/896)
+- Expose cooperative PDFium tasks and opt-in HTTP range validation through `pdfrx_engine` 0.10.2. Native progressive loading keeps its existing defaults. [#891](https://github.com/espresso3389/pdfrx/pull/891), [#892](https://github.com/espresso3389/pdfrx/pull/892)
+
+# 3.3.0
+
+- Expose cancellable page text extraction through `pdfrx_engine` 0.10.1. Dense in-page searches also yield to cancellation. [#903](https://github.com/espresso3389/pdfrx/pull/903), [#904](https://github.com/espresso3389/pdfrx/pull/904)
+- Reuse page layout for search highlights and color changes, and reuse covered partial renders during `goToPosition()`. Reduce repeated accessibility text loads and geometry calculations while scrolling. [#903](https://github.com/espresso3389/pdfrx/pull/903), [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Keep the current page when missing fonts trigger a reload. Interrupted navigation now completes without reporting the superseded destination. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Reduce repeated work when reading sparse byte ranges on Web and keep missing-font reports scoped to the document during metadata loading. [#903](https://github.com/espresso3389/pdfrx/pull/903)
+
 # 3.2.0
 
 - Extract embedded images with `PdfPage.loadImages()` on native PDFium and Web. Each placement includes page-space bounds and intrinsic dimensions. Decode individual images on demand with `loadImage()`. [#877](https://github.com/espresso3389/pdfrx/pull/877), [#887](https://github.com/espresso3389/pdfrx/pull/887)

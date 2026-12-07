@@ -1,3 +1,22 @@
+# 0.10.4
+
+- Correct document assembly permission checks for PDFs using security handler revision 3 or later. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 0.10.3
+
+- Correct reversed print and copy permission checks for PDFs. [#908](https://github.com/espresso3389/pdfrx/issues/908)
+
+# 0.10.2
+
+- Run native PDFium work in steps with the optional `PdfrxCooperativeTaskRunner` interface. Rendering can run between steps, and a document supplied to a task stays open until the task completes. [#891](https://github.com/espresso3389/pdfrx/pull/891)
+- Set `Pdfrx.pinHttpRangeRepresentation` to verify that partial native HTTP responses belong to the same version of a PDF. Enabling it refreshes unverified disk caches and uses a full download when a strong ETag is unavailable. The default continues to allow progressive downloads without an ETag. [#892](https://github.com/espresso3389/pdfrx/pull/892)
+
+# 0.10.1
+
+- Add `PdfPage.loadTextCancellable()`. Native PDFium can skip queued text extraction before it starts. Proxy pages forward cancellation, and existing backends can continue implementing `loadText()`. [#904](https://github.com/espresso3389/pdfrx/pull/904)
+- Keep native HTTP cache working copies independently writable when several documents open the same cached URI concurrently. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+- Complete a blocked native worker task with an error when no queued task can release its resources, so subsequent requests can run. [#906](https://github.com/espresso3389/pdfrx/pull/906)
+
 # 0.10.0
 
 - Add `PdfPage.loadImages()` and `PdfRawImage` for on-demand embedded image extraction. Native PDFium reports individual placements inside nested forms and invalidates stale image handles after page edits. **Backend compatibility:** custom `PdfPage` implementations must implement `loadImages()`. [#877](https://github.com/espresso3389/pdfrx/pull/877), [#887](https://github.com/espresso3389/pdfrx/pull/887)
