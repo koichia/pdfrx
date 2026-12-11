@@ -11,6 +11,8 @@ import 'package:pdfrx_engine/pdfrx_engine.dart';
 import 'package:pdfrx_engine/src/font_environment.dart';
 // ignore: implementation_imports
 import 'package:pdfrx_engine/src/pdf_page_proxies.dart';
+// ignore: implementation_imports
+import 'package:pdfrx_engine/src/pdf_structure.dart' show resolvePdfiumStructure;
 import 'package:rxdart/rxdart.dart';
 import 'package:synchronized/extension.dart';
 import 'package:web/web.dart' as web;
@@ -982,7 +984,7 @@ class _WasmPageImage implements PdfPageImageObject {
 
   @override
   Future<PdfRawImage?> loadImage() async {
-    if (!page._canReadImages) return null;
+    if (!page._canReadPageObjects) return null;
     final reply = await page.document._runIfOpen(
       () => _sendCommandTaking<JSUint8Array>(
         'decodePageImage',
@@ -990,19 +992,19 @@ class _WasmPageImage implements PdfPageImageObject {
         parameters: {...page._imageParameters, 'path': path, 'width': width, 'height': height},
       ),
     );
-    if (reply == null || !page._canReadImages) return null;
+    if (reply == null || !page._canReadPageObjects) return null;
     final (meta, pixels) = reply;
     if (pixels == null) return null;
     return PdfRawImage.create(
       pixels.toDart,
-      width: meta['width'] as int,
-      height: meta['height'] as int,
-      format: PdfPixelFormat.values[(meta['format'] as int) - 1],
+      width: (meta['width'] as num).toInt(),
+      height: (meta['height'] as num).toInt(),
+      format: PdfPixelFormat.values[(meta['format'] as num).toInt() - 1],
     );
   }
 }
 
-class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
+class _PdfPageWasm extends PdfPage with PdfPageLinkCache implements PdfPageStructTreeSource {
   _PdfPageWasm(
     this.document,
     int pageIndex,
@@ -1086,18 +1088,18 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
 
   @override
   Future<List<PdfPageImageObject>> loadImages() async {
-    if (!_canReadImages) return const [];
+    if (!_canReadPageObjects) return const [];
     final result = await document._runIfOpen(() => _sendCommand('listPageImages', parameters: _imageParameters));
-    if (result == null || !_canReadImages) return const [];
+    if (result == null || !_canReadPageObjects) return const [];
     return List.unmodifiable(
       (result['images'] as List).map((value) {
         final item = value as Map;
         final rect = (item['bounds'] as List).cast<num>();
         return _WasmPageImage(
           this,
-          (item['path'] as List).cast<int>(),
-          item['width'] as int,
-          item['height'] as int,
+          (item['path'] as List).cast<num>().map((index) => index.toInt()).toList(),
+          (item['width'] as num).toInt(),
+          (item['height'] as num).toInt(),
           PdfRect(
             rect[0].toDouble() - bbLeft,
             rect[1].toDouble() - bbBottom,
@@ -1110,7 +1112,7 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
   }
 
   final int _revision;
-  bool get _canReadImages =>
+  bool get _canReadPageObjects =>
       isLoaded &&
       !document.isDisposed &&
       !document._assembling &&
@@ -1119,6 +1121,25 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
               identical(document.pages[pageNumber - 1].unwrap<_PdfPageWasm>(), this)) ||
           document.pages.any((p) => identical(p.unwrap<_PdfPageWasm>(), this)));
   Map<Object?, dynamic> get _imageParameters => {...document._workerParameters, 'pageIndex': pageNumber - 1};
+
+  @override
+  Future<PdfPageStructTree?> loadStructTree({PdfStructDetail detail = PdfStructDetail.textAndRects}) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available');
+    final Map<Object?, dynamic>? result;
+    try {
+      result = await document._runIfOpen(
+        () => _sendCommand(
+          'loadStructTree',
+          parameters: {...document._workerParameters, 'pageIndex': pageNumber - 1, 'detail': detail.name},
+        ),
+      );
+    } catch (e) {
+      throw PdfException('Could not read page structure: $e');
+    }
+    if (result == null || !_canReadPageObjects) throw StateError('Page is no longer available');
+    document.updateMissingFonts(result['missingFonts']);
+    return resolvePdfiumStructure(result, detail, pageNumber, bbLeft, bbBottom);
+  }
 
   @override
   Future<PdfPageRawText?> loadText() async {
@@ -1186,7 +1207,10 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
     fullHeight ??= this.height;
     width ??= fullWidth.toInt();
     height ??= fullHeight.toInt();
-    backgroundColor ??= 0xffffffff; // white background
+    final invert = (flags & PdfPageRenderFlags.invertColors) != 0;
+    final dark = (flags & PdfPageRenderFlags.darkMode) != 0 && !invert;
+    final curve = dark ? PdfDarkModeToneCurve.current : null;
+    final backdrop = backgroundColor ?? curve?.paperColor ?? (invert ? 0xff000000 : 0xffffffff);
 
     // This built-in backend shares the engine scheduling zone.
     // ignore: invalid_use_of_internal_member
@@ -1210,7 +1234,10 @@ class _PdfPageWasm extends PdfPage with PdfPageLinkCache {
             'height': height,
             'fullWidth': fullWidth,
             'fullHeight': fullHeight,
-            'backgroundColor': backgroundColor,
+            'backgroundColor': invert ? backdrop ^ 0x00ffffff : backdrop,
+            // A read-only typed-data view can lose indexed access when cloned into a JS worker.
+            if (curve != null) 'toneCurve': Uint16List.fromList(curve.samples),
+            'invert': invert,
             'rotation': rotationOverride != null ? (rotationOverride.index - rotation.index + 4) & 3 : 0,
             'annotationRenderingMode': annotationRenderingMode.index,
             'flags': flags,

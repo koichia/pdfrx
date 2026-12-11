@@ -67,7 +67,7 @@ Add this to your package's `pubspec.yaml` file and execute `flutter pub get`:
 
 ```yaml
 dependencies:
-  pdfrx: ^3.4.2
+  pdfrx: ^3.6.0
 ```
 
 **Note:** You only need to add `pdfrx` to your dependencies. The `pdfrx_engine` package is automatically included as a dependency of `pdfrx`.
@@ -202,6 +202,8 @@ PdfDocumentViewBuilder.asset(
 - [PdfPageView](https://pub.dev/documentation/pdfrx/latest/pdfrx/PdfPageView-class.html) - Single page display widget
 
 ### Low-Level PDF API (pdfrx_engine)
+
+For page tags, heading text, and content rectangles, see [Exploring tagged PDF structure](https://github.com/espresso3389/pdfrx/blob/master/doc/Tagged-PDF-Structure.md).
 
 For advanced use cases requiring direct PDF manipulation without Flutter widgets, see the [pdfrx_engine API reference](https://pub.dev/documentation/pdfrx_engine/latest/). This includes:
 

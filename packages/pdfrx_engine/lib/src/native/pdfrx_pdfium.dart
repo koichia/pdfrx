@@ -17,6 +17,7 @@ import 'package:synchronized/extension.dart';
 
 import '../font_environment.dart';
 import '../pdf_annotation.dart';
+import '../pdf_dark_mode_tone_curve.dart';
 import '../pdf_datetime.dart';
 import '../pdf_dest.dart';
 import '../pdf_document.dart';
@@ -34,6 +35,7 @@ import '../pdf_page_proxies.dart';
 import '../pdf_page_status_change.dart';
 import '../pdf_permissions.dart';
 import '../pdf_rect.dart';
+import '../pdf_structure.dart';
 import '../pdf_text.dart';
 import '../pdf_text_formatter.dart';
 import '../pdfrx.dart';
@@ -47,6 +49,8 @@ import 'pdfium_file_access.dart';
 import 'pdfium_file_write.dart';
 import 'worker.dart';
 import 'resource_lifetime.dart';
+
+part 'pdfium_structure.dart';
 
 String? _fontCachePath;
 List<String> _fontPaths = const [];
@@ -2029,7 +2033,7 @@ class _DocumentPageArranger with ShuffleItemsInPlaceMixin {
 
 class _PdfPagePdfium extends PdfPage
     with PdfPageLinkCache
-    implements PdfPageSearchTextSource, PdfPageCancelableTextSource {
+    implements PdfPageSearchTextSource, PdfPageCancelableTextSource, PdfPageStructTreeSource {
   @override
   final _PdfDocumentPdfium document;
   @override
@@ -2064,7 +2068,7 @@ class _PdfPagePdfium extends PdfPage
 
   final int _assemblyRevision;
 
-  bool get _canLoadImages {
+  bool get _canReadPageObjects {
     if (document.isDisposed || !isLoaded || _assemblyRevision != document._assemblyRevision) return false;
     final pages = document.pages;
     if (pageNumber <= pages.length && identical(pages[pageNumber - 1].unwrap<_PdfPagePdfium>(), this)) return true;
@@ -2099,7 +2103,10 @@ class _PdfPagePdfium extends PdfPage
     fullHeight ??= this.height;
     width ??= fullWidth.toInt();
     height ??= fullHeight.toInt();
-    backgroundColor ??= 0xffffffff; // white background
+    final invert = (flags & PdfPageRenderFlags.invertColors) != 0;
+    final dark = (flags & PdfPageRenderFlags.darkMode) != 0 && !invert;
+    final curve = dark ? PdfDarkModeToneCurve.current : null;
+    final backdrop = backgroundColor ?? curve?.paperColor ?? (invert ? 0xff000000 : 0xffffffff);
     Pointer<Uint8> buffer = nullptr;
     try {
       final bufferAddress = await using((arena) async {
@@ -2119,7 +2126,9 @@ class _PdfPagePdfium extends PdfPage
                 height: height!,
                 fullWidth: fullWidth!.toInt(),
                 fullHeight: fullHeight!.toInt(),
-                backgroundColor: backgroundColor!,
+                backgroundColor: invert ? backdrop ^ 0x00ffffff : backdrop,
+                curve: curve,
+                invert: invert,
                 rotation: rotationOverride != null ? ((rotationOverride.index - rotation.index + 4) & 3) : 0,
                 annotationRenderingMode: annotationRenderingMode,
                 flags: flags & 0xffff, // Ensure flags are within 16-bit range
@@ -2171,6 +2180,20 @@ class _PdfPagePdfium extends PdfPage
 
   @override
   Future<String?> loadSearchTextUncached() => _loadText(PdfTextFormatter.formatSearchText);
+
+  @override
+  Future<PdfPageStructTree?> loadStructTree({PdfStructDetail detail = PdfStructDetail.textAndRects}) async {
+    if (!_canReadPageObjects) throw StateError('Page is not available');
+    final tree = await document._computeWithArena(_extractPageStructure, (
+      document: document.document.address,
+      pageNumber: pageNumber,
+      detail: detail,
+      left: bbLeft,
+      bottom: bbBottom,
+    ));
+    if (!_canReadPageObjects) throw StateError('Page is no longer available');
+    return tree;
+  }
 
   @override
   Future<PdfPageRawText?> loadTextWithCancellation(PdfPageRenderCancellationToken cancellationToken) =>
@@ -2252,14 +2275,14 @@ class _PdfPagePdfium extends PdfPage
 
   @override
   Future<List<PdfPageImageObject>> loadImages() async {
-    if (!_canLoadImages) return const [];
+    if (!_canReadPageObjects) return const [];
     final infos = await document._computeWithArena(_collectImageObjects, (
       docHandle: document.document.address,
       pageNumber: pageNumber,
       bbLeft: bbLeft,
       bbBottom: bbBottom,
     ));
-    if (!_canLoadImages) return const [];
+    if (!_canReadPageObjects) return const [];
     return List.unmodifiable([
       for (final info in infos)
         _PdfPageImageObjectPdfium._(
@@ -2650,7 +2673,7 @@ class _PdfPageImageObjectPdfium implements PdfPageImageObject {
   @override
   Future<PdfRawImage?> loadImage() async {
     final document = page.document;
-    if (!page._canLoadImages) return null;
+    if (!page._canReadPageObjects) return null;
     final data = await document._computeWithArena(_PdfPagePdfium._decodeImageObject, (
       docHandle: document.document.address,
       pageNumber: page.pageNumber,
@@ -2658,12 +2681,14 @@ class _PdfPageImageObjectPdfium implements PdfPageImageObject {
       width: width,
       height: height,
     ));
-    if (data == null || !page._canLoadImages) return null;
+    if (data == null || !page._canReadPageObjects) return null;
     return PdfRawImage.create(data.pixels, width: data.width, height: data.height, format: data.format);
   }
 }
 
 typedef _PdfiumRenderParams = ({
+  PdfDarkModeToneCurve? curve,
+  bool invert,
   int document,
   int pageNumber,
   int x,
@@ -2795,6 +2820,9 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
       _page = _loadPageForFontReport(pdfium_bindings.FPDF_DOCUMENT.fromAddress(params.document), params.pageNumber - 1);
       if (_page == nullptr) throw PdfException('FPDF_LoadPage(${params.pageNumber}) failed.');
       if (isCanceled) return true;
+      final curve = params.curve;
+      if (curve != null) _applyToneCurve(curve);
+      if (isCanceled) return true;
       pdfium.FPDFBitmap_FillRect(_bitmap, 0, 0, params.width, params.height, params.backgroundColor);
       _pause = calloc<pdfium_bindings.IFSDK_PAUSE>();
       _pauseCallback = NativeCallable<Int Function(Pointer<pdfium_bindings.IFSDK_PAUSE>)>.isolateLocal(
@@ -2813,6 +2841,9 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
     final int status;
     if (!_renderStarted) {
       _renderStarted = true;
+      final flags =
+          params.flags |
+          (params.annotationRenderingMode != PdfAnnotationRenderingMode.none ? pdfium_bindings.FPDF_ANNOT : 0);
       status = pdfium.FPDF_RenderPageBitmap_Start(
         _bitmap,
         _page,
@@ -2821,8 +2852,7 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
         params.fullWidth,
         params.fullHeight,
         params.rotation,
-        params.flags |
-            (params.annotationRenderingMode != PdfAnnotationRenderingMode.none ? pdfium_bindings.FPDF_ANNOT : 0),
+        flags,
         _pause,
       );
     } else {
@@ -2855,9 +2885,36 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
     return _finishRendering();
   }
 
+  // Each render loads its own page handle and closes it without generating or saving content.
+  void _applyToneCurve(PdfDarkModeToneCurve curve) => using((arena) {
+    final rgba = arena<UnsignedInt>(4);
+    final objects = [
+      for (var i = 0, n = pdfium.FPDFPage_CountObjects(_page); i < n; i++) pdfium.FPDFPage_GetObject(_page, i),
+    ];
+    final visited = <int>{};
+    while (objects.isNotEmpty && !isCanceled) {
+      final object = objects.removeLast();
+      if (object == nullptr || !visited.add(object.address)) continue;
+      final type = pdfium.FPDFPageObj_GetType(object);
+      if (type == pdfium_bindings.FPDF_PAGEOBJ_FORM) {
+        for (var i = 0, n = pdfium.FPDFFormObj_CountObjects(object); i < n; i++) {
+          objects.add(pdfium.FPDFFormObj_GetObject(object, i));
+        }
+      } else if (type == pdfium_bindings.FPDF_PAGEOBJ_PATH || type == pdfium_bindings.FPDF_PAGEOBJ_TEXT) {
+        for (final stroke in [false, true]) {
+          final read = stroke ? pdfium.FPDFPageObj_GetStrokeColor : pdfium.FPDFPageObj_GetFillColor;
+          if (read(object, rgba, rgba + 1, rgba + 2, rgba + 3) == 0) continue;
+          final color = curve.transformRgb(rgba[0], rgba[1], rgba[2]);
+          final write = stroke ? pdfium.FPDFPageObj_SetStrokeColor : pdfium.FPDFPageObj_SetFillColor;
+          write(object, color >> 16, (color >> 8) & 255, color & 255, rgba[3]);
+        }
+      }
+    }
+  });
+
   bool _finishRendering() {
     if (isCanceled) return true;
-    if (params.premultipliedAlpha) {
+    if (params.premultipliedAlpha || params.invert) {
       // Check cancellation in bounded chunks, and yield after a short time slice without scheduling every chunk.
       const bytesPerChunk = 64 * 1024 * 4;
       final pixels = _buffer;
@@ -2868,6 +2925,12 @@ class _PdfiumRenderTask extends BackgroundWorkerTask<_WithMissingFonts<int>> {
       do {
         final end = min(_convertedBytes + bytesPerChunk, length);
         for (var i = _convertedBytes; i < end; i += 4) {
+          if (params.invert) {
+            pixels[i] ^= 255;
+            pixels[i + 1] ^= 255;
+            pixels[i + 2] ^= 255;
+          }
+          if (!params.premultipliedAlpha) continue;
           final alpha = pixels[i + 3];
           pixels[i] = pixels[i] * alpha ~/ 255;
           pixels[i + 1] = pixels[i + 1] * alpha ~/ 255;

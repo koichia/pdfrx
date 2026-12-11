@@ -2393,6 +2393,43 @@ function _renderPage(params) {
   return _captureMissingFonts(fonts, () => _renderPageWithFonts(params, fonts));
 }
 
+// Match PdfDarkModeToneCurve.transformRgb. The 511 samples come from the Dart caller.
+function applyToneCurve(page, samples) {
+  const api = Pdfium.wasmExports;
+  const scratch = api.malloc(16);
+  if (!scratch) throw new Error('Failed to allocate color components');
+  try {
+    const objects = [];
+    for (let i = 0, n = api.FPDFPage_CountObjects(page); i < n; i++) objects.push(api.FPDFPage_GetObject(page, i));
+    const visited = new Set();
+    while (objects.length) {
+      const obj = objects.pop();
+      if (!obj || visited.has(obj)) continue;
+      visited.add(obj);
+      const type = api.FPDFPageObj_GetType(obj);
+      if (type === 5) { // FPDF_PAGEOBJ_FORM
+        for (let i = 0, n = api.FPDFFormObj_CountObjects(obj); i < n; i++) objects.push(api.FPDFFormObj_GetObject(obj, i));
+      } else if (type === 1 || type === 2) { // FPDF_PAGEOBJ_TEXT or FPDF_PAGEOBJ_PATH
+        recolor(obj, api.FPDFPageObj_GetFillColor, api.FPDFPageObj_SetFillColor);
+        recolor(obj, api.FPDFPageObj_GetStrokeColor, api.FPDFPageObj_SetStrokeColor);
+      }
+    }
+  } finally {
+    api.free(scratch);
+  }
+
+  function recolor(obj, read, write) {
+    if (!read(obj, scratch, scratch + 4, scratch + 8, scratch + 12)) return;
+    const [r, g, b, a] = new Uint32Array(Pdfium.memory.buffer, scratch, 4);
+    const sum = Math.min(r, g, b) + Math.max(r, g, b);
+    const target = samples[sum];
+    const span = Math.min(sum, 510 - sum);
+    const scale = span ? Math.min(target, 510 - target) / span : 0;
+    const channel = c => Math.min(255, Math.max(0, Math.round((target + (2 * c - sum) * scale) / 2)));
+    write(obj, channel(r), channel(g), channel(b), a);
+  }
+}
+
 function _renderPageWithFonts(params, fonts) {
   const {
     docHandle,
@@ -2440,6 +2477,7 @@ function _renderPageWithFonts(params, fonts) {
 
     const pdfiumFlags =
       (flags & 0xffff) | (annotationRenderingMode !== PdfAnnotationRenderingMode_none ? FPDF_ANNOT : 0);
+    if (params.toneCurve) applyToneCurve(pageHandle, params.toneCurve);
     Pdfium.wasmExports.FPDF_RenderPageBitmap(bitmap, pageHandle, -x, -y, fullWidth, fullHeight, rotation, pdfiumFlags);
 
     if (formHandle && annotationRenderingMode == PdfAnnotationRenderingMode_annotationAndForms) {
@@ -2456,6 +2494,13 @@ function _renderPageWithFonts(params, fonts) {
       );
     }
     const src = new Uint8Array(Pdfium.memory.buffer, bufferPtr, bufferSize);
+    if (params.invert) {
+      for (let i = 0; i < src.length; i += 4) {
+        src[i] ^= 255;
+        src[i + 1] ^= 255;
+        src[i + 2] ^= 255;
+      }
+    }
     // The internal display hint is used only when Flutter does not need the raw pixels for resizing.
     // Keep transparent/premultiplied images on the established raw path to preserve their alpha semantics.
     const useBitmap = (flags & 0x40000000) && !(flags & premultipliedAlpha) && (backgroundColor >>> 24) === 255;
@@ -2528,6 +2573,114 @@ function _memset(ptr, value, num) {
   for (let i = 0; i < num; i++) {
     buffer[i] = value;
   }
+}
+
+function loadStructTree(params) {
+  return _withDocumentOperation(params, async (lifetime) => {
+    await _ensurePageAvailable(params.docHandle, params.pageIndex, lifetime);
+    lifetime.assertOpen();
+    const fonts = {};
+    return _captureMissingFonts(fonts, () => {
+      const api = Pdfium.wasmExports;
+      const page = api.FPDF_LoadPage(params.docHandle, params.pageIndex);
+      if (!page) throw new Error('Could not load page structure');
+      try {
+        const tree = api.FPDF_StructTree_GetForPage(page);
+        if (!tree) return { roots: null, missingFonts: fonts };
+        try {
+          return { ...readStructure(api, tree, page, params.detail), missingFonts: fonts };
+        } finally {
+          api.FPDF_StructTree_Close(tree);
+        }
+      } finally {
+        api.FPDF_ClosePage(page);
+      }
+    });
+  });
+}
+
+function readStructure(api, tree, page, detail) {
+  const active = new Set();
+  function stringValue(getter, elementHandle) {
+    const size = getter(elementHandle, 0, 0);
+    if (size < 2) return null;
+    const ptr = api.malloc(size);
+    if (!ptr) throw new Error('Could not allocate structure metadata');
+    try {
+      if (getter(elementHandle, ptr, size) !== size) throw new Error('Could not read structure metadata');
+      return new TextDecoder('utf-16le').decode(new Uint8Array(api.memory.buffer, ptr, size - 2));
+    } finally {
+      api.free(ptr);
+    }
+  }
+
+  function element(elementHandle) {
+    if (active.size >= 256 || active.has(elementHandle)) throw new Error('Invalid or excessively deep structure tree');
+    active.add(elementHandle);
+    const children = [];
+    const count = api.FPDF_StructElement_CountChildren(elementHandle);
+    if (count < 0) throw new Error('Could not enumerate structure children');
+    for (let i = 0; i < count; i++) {
+      const child = api.FPDF_StructElement_GetChildAtIndex(elementHandle, i);
+      children.push(child ? element(child) : api.FPDF_StructElement_GetChildMarkedContentID(elementHandle, i));
+    }
+    active.delete(elementHandle);
+    return {
+      type: stringValue(api.FPDF_StructElement_GetType, elementHandle) ?? '',
+      actualText: stringValue(api.FPDF_StructElement_GetActualText, elementHandle),
+      altText: stringValue(api.FPDF_StructElement_GetAltText, elementHandle),
+      language: stringValue(api.FPDF_StructElement_GetLang, elementHandle),
+      children,
+    };
+  }
+
+  const roots = [], objects = [], chars = [];
+  const rootCount = api.FPDF_StructTree_CountChildren(tree);
+  if (rootCount < 0) throw new Error('Could not enumerate structure roots');
+  for (let i = 0; i < rootCount; i++) {
+    const root = api.FPDF_StructTree_GetChildAtIndex(tree, i);
+    if (root) roots.push(element(root));
+  }
+  if (detail === 'hierarchy' || !roots.length) return { roots, objects, chars };
+
+  const indices = new Map();
+  function visit(objectHandle, parent, depth) {
+    if (!objectHandle || depth > 256 || indices.has(objectHandle)) throw new Error('Could not identify a unique page object occurrence');
+    const index = objects.length;
+    indices.set(objectHandle, index);
+    objects.push([parent, api.FPDFPageObj_GetMarkedContentID(objectHandle)]);
+    if (api.FPDFPageObj_GetType(objectHandle) === 5) { // FPDF_PAGEOBJ_FORM
+      const count = api.FPDFFormObj_CountObjects(objectHandle);
+      if (count < 0) throw new Error('Could not enumerate Form objects');
+      for (let i = 0; i < count; i++) visit(api.FPDFFormObj_GetObject(objectHandle, i), index, depth + 1);
+    }
+  }
+  const count = api.FPDFPage_CountObjects(page);
+  if (count < 0) throw new Error('Could not enumerate page objects');
+  for (let i = 0; i < count; i++) visit(api.FPDFPage_GetObject(page, i), -1, 0);
+  const textPage = api.FPDFText_LoadPage(page);
+  if (!textPage) throw new Error('Could not load page text');
+  let box = 0;
+  try {
+    if (detail === 'textAndRects') {
+      box = api.malloc(32);
+      if (!box) throw new Error('Could not allocate character box');
+    }
+    const length = api.FPDFText_CountChars(textPage);
+    if (length < 0) throw new Error('Could not read page text');
+    for (let i = 0; i < length; i++) {
+      const objectHandle = api.FPDFText_GetTextObject(textPage, i);
+      const index = objectHandle ? indices.get(objectHandle) : -1;
+      if (index === undefined) throw new Error('Unrecognized text object');
+      const hasBox = box && api.FPDFText_GetCharBox(textPage, i, box, box + 16, box + 24, box + 8);
+      chars.push([index, api.FPDFText_GetUnicode(textPage, i), api.FPDFText_IsGenerated(textPage, i) === 1,
+        hasBox ? Array.from(new Float64Array(api.memory.buffer, box, 4)) : null]);
+    }
+  } finally {
+    if (box) api.free(box);
+    api.FPDFText_ClosePage(textPage);
+  }
+  return { roots, objects, chars };
 }
 
 /**
@@ -3954,6 +4107,7 @@ const functions = {
   renderPage,
   cancelRender,
   loadText,
+  loadStructTree,
   loadLinks,
   listPageImages,
   decodePageImage,

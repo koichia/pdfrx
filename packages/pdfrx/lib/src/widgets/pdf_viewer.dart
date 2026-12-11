@@ -17,6 +17,7 @@ import 'package:vector_math/vector_math_64.dart' as vec;
 
 import '../pdf_document_ref.dart';
 import '../pdfrx_flutter.dart';
+import '../pdfrx_localizations.dart';
 import '../utils/edge_insets_extensions.dart';
 import '../utils/platform.dart';
 import 'interactive_viewer.dart' as iv;
@@ -406,6 +407,12 @@ class _PdfViewerState extends State<PdfViewer>
   late final int _viewerInstanceId;
   static int _viewerInstanceCounter = 0;
 
+  int get _pageBackgroundColor {
+    if (!widget.params.darkMode) return 0xffffffff;
+    if (!widget.params.excludeImages) return 0xff000000;
+    return widget.params.darkModeToneCurve?.paperColor ?? 0xff000000;
+  }
+
   @override
   void didUpdateWidget(covariant PdfViewer oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -489,7 +496,11 @@ class _PdfViewerState extends State<PdfViewer>
 
     if (oldWidget?.documentRef.key == widget.documentRef.key) {
       if (widget.params.doChangesRequireReload(oldWidget?.params)) {
-        if (widget.params.annotationRenderingMode != oldWidget?.params.annotationRenderingMode) {
+        if (widget.params.annotationRenderingMode != oldWidget?.params.annotationRenderingMode ||
+            widget.params.darkMode != oldWidget?.params.darkMode ||
+            (widget.params.darkMode &&
+                (widget.params.excludeImages != oldWidget?.params.excludeImages ||
+                    widget.params.darkModeToneCurve != oldWidget?.params.darkModeToneCurve))) {
           _imageCache.releaseAllImages();
           _magnifierImageCache.releaseAllImages();
         }
@@ -2310,6 +2321,7 @@ class _PdfViewerState extends State<PdfViewer>
     final renderBox = context.findRenderObject();
     if (renderBox is! RenderBox) return [];
 
+    final localizations = PdfrxLocalizations.of(context);
     final widgets = <Widget>[];
     final targetRect = _visibleRect;
 
@@ -2389,7 +2401,7 @@ class _PdfViewerState extends State<PdfViewer>
           child: Semantics(
             container: true,
             explicitChildNodes: true,
-            label: 'Page ${page.pageNumber}',
+            label: localizations.pageLabel(page.pageNumber),
             sortKey: OrdinalSortKey(page.pageNumber.toDouble()),
             child: Stack(fit: StackFit.expand, children: children),
           ),
@@ -2671,7 +2683,7 @@ class _PdfViewerState extends State<PdfViewer>
         canvas.drawRect(
           rect,
           Paint()
-            ..color = Colors.white
+            ..color = Color(_pageBackgroundColor)
             ..style = PaintingStyle.fill
             ..colorFilter = pageImageColorFilter,
         );
@@ -2706,7 +2718,7 @@ class _PdfViewerState extends State<PdfViewer>
       }
 
       if ((!enableLowResolutionPagePreview || pageScale > shownPreviewScale) && partial != null) {
-        partial.draw(canvas, filterQuality, pageImageColorFilter);
+        partial.draw(canvas, rect, filterQuality, pageImageColorFilter);
       }
 
       if (paintedVisiblePages != null && cache.visiblePageNumbers.contains(page.pageNumber)) {
@@ -3313,7 +3325,10 @@ class _PdfViewerState extends State<PdfViewer>
           rendered = await page.renderForDisplay(
             fullWidth: width,
             fullHeight: height,
-            backgroundColor: 0xffffffff,
+            backgroundColor: _pageBackgroundColor,
+            darkMode: widget.params.darkMode,
+            excludeImages: widget.params.excludeImages,
+            darkModeToneCurve: widget.params.darkModeToneCurve,
             annotationRenderingMode: widget.params.annotationRenderingMode,
             flags: widget.params.limitRenderingCache ? PdfPageRenderFlags.limitedImageCache : PdfPageRenderFlags.none,
             cancellationToken: cancellationToken,
@@ -3514,7 +3529,10 @@ class _PdfViewerState extends State<PdfViewer>
         height: height,
         fullWidth: fullWidth,
         fullHeight: fullHeight,
-        backgroundColor: 0xffffffff,
+        backgroundColor: _pageBackgroundColor,
+        darkMode: widget.params.darkMode,
+        excludeImages: widget.params.excludeImages,
+        darkModeToneCurve: widget.params.darkModeToneCurve,
         annotationRenderingMode: widget.params.annotationRenderingMode,
         flags: flags,
         cancellationToken: cancellationToken,
@@ -4238,7 +4256,11 @@ class _PdfViewerState extends State<PdfViewer>
   }
 
   void _onTextPanStart(DragStartDetails details) {
-    if (_isInteractionGoingOn) return;
+    // Mouse text selection shares the pointer with InteractiveViewer's scale
+    // recognizer. Allow that desktop gesture to start even if the viewer has
+    // already marked its interaction as active. Touch selection uses handles
+    // and does not install this pan recognizer.
+    if (_isInteractionGoingOn && _pointerDeviceKind != PointerDeviceKind.mouse) return;
     _selPartMoving = _TextSelectionPart.free;
     _isSelectingAllText = false;
     _contextMenuDocumentPosition = null;
@@ -5774,14 +5796,15 @@ class _PdfPageImageCache {
     cancellationTokens.clear();
   }
 
-  /// Marks the cached bitmaps for [pageNumber] as needing a re-render.
-  ///
-  /// [page] must only be supplied for a metadata-only update. Bitmaps rendered
-  /// from that same geometry can then be retained after progressive measurement.
-  /// Content reloads and page moves invalidate images regardless of geometry.
+  /// Keeps fallback bitmaps only for metadata-only changes, which supply [page].
   void makeCacheImageForPageDirty(int pageNumber, {PdfPage? page}) {
-    final geometry = page == null ? null : _pageGeometryOf(page);
-    bool stillValid(_PdfImageWithScale image) => geometry != null && image.pageGeometry == geometry;
+    if (page == null) {
+      // A changed slot can now contain a different page.
+      removeCacheImagesForPage(pageNumber);
+      return;
+    }
+    final geometry = _pageGeometryOf(page);
+    bool stillValid(_PdfImageWithScale image) => image.pageGeometry == geometry;
 
     final image = pageImages[pageNumber];
     if (image != null && !stillValid(image)) {
@@ -5961,13 +5984,24 @@ class _PdfImageWithScaleAndRect extends _PdfImageWithScale {
   int get bottom => top + height;
   int get right => left + width;
 
-  void draw(Canvas canvas, [FilterQuality filterQuality = FilterQuality.low, ColorFilter? colorFilter]) {
+  /// Draws the image on the page at [pageRect], its current place in the layout. The image was rendered for
+  /// [PartialRenderingRegion.pageRect]; when measuring other pages has moved the page since then, the image moves
+  /// with it until its replacement is rendered.
+  void draw(Canvas canvas, Rect pageRect, [FilterQuality filterQuality = FilterQuality.low, ColorFilter? colorFilter]) {
+    final renderedPageRect = region.pageRect;
     canvas.save();
-    canvas.clipRect(region.pageRect);
+    canvas.clipRect(pageRect);
     canvas.drawImageRect(
       image,
       Rect.fromLTWH(0, 0, width.toDouble(), height.toDouble()),
-      rect,
+      pageRect == renderedPageRect
+          ? rect
+          : Rect.fromLTRB(
+              pageRect.left + (rect.left - renderedPageRect.left) * pageRect.width / renderedPageRect.width,
+              pageRect.top + (rect.top - renderedPageRect.top) * pageRect.height / renderedPageRect.height,
+              pageRect.left + (rect.right - renderedPageRect.left) * pageRect.width / renderedPageRect.width,
+              pageRect.top + (rect.bottom - renderedPageRect.top) * pageRect.height / renderedPageRect.height,
+            ),
       Paint()
         ..filterQuality = filterQuality
         ..colorFilter = colorFilter,
